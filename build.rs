@@ -5,6 +5,27 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(xtx_codegen)");
+    if matches!(
+        env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+        Ok("x86_64" | "aarch64")
+    ) {
+        println!("cargo:rustc-cfg=xtx_codegen");
+        println!("cargo:rerun-if-changed=src/codegen.cpp");
+        println!("cargo:rerun-if-changed=vendor/luau736");
+        let mut compiler = cc::Build::new();
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            compiler.flag("/EHsc");
+        }
+        compiler
+            .cpp(true)
+            .std("c++17")
+            .include("vendor/luau736")
+            .define("LUA_API", "extern \"C\"")
+            .define("LUAI_MAXCSTACK", "1000000")
+            .file("src/codegen.cpp")
+            .compile("xtx_codegen");
+    }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("missing manifest path"));
     let library_root = manifest.join("lib");
     println!("cargo:rerun-if-changed={}", library_root.display());

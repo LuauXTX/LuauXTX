@@ -1396,6 +1396,7 @@ dependencies = [
 name = "luauxtx"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "futures-util",
  "glyphon",
  "image",

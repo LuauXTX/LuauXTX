@@ -144,12 +144,16 @@ impl RawLua {
 
         // Init Luau code generator (jit)
         #[cfg(feature = "luau-jit")]
-        if ffi::luau_codegen_supported() != 0 {
+        if options.jit_compiler.is_some() && ffi::luau_codegen_supported() != 0 {
             ffi::luau_codegen_create(state);
         }
 
         let rawlua = Self::init_from_ptr(state, true);
         let extra = rawlua.lock().extra.get();
+        #[cfg(feature = "luau-jit")]
+        {
+            (*extra).jit_compiler = options.jit_compiler;
+        }
 
         mlua_expect!(
             load_std_libs(state, libs),
@@ -401,8 +405,8 @@ impl RawLua {
             },
         );
         #[cfg(feature = "luau-jit")]
-        if status == ffi::LUA_OK && (*self.extra.get()).enable_jit && ffi::luau_codegen_supported() != 0 {
-            ffi::luau_codegen_compile(state, -1);
+        if status == ffi::LUA_OK {
+            ExtraData::compile_jit(state);
         }
         status
     }

@@ -7,7 +7,7 @@ you trust the script, all its dependencies, and the libraries they load.
 The native CLI disables FFI by default. Put `--allow-ffi` **before** the entry
 script. Permission applies to the entire VM, including imported packages.
 Passing the flag as a script argument has no effect on permissions. The browser
-and the standalone `run` host do not provide FFI. Disabling this module does
+and the Rust `luauxtx::run` host do not provide FFI. Disabling this module does
 not isolate scripts from the CLI's other system and process APIs.
 
 ## Try the example
@@ -34,10 +34,7 @@ the library with your own C ABI exports without rebuilding LuauXTX.
 ```luau
 local ffi = require("@xtx/ffi") -- also available as @luauxtx/ffi
 local lib = ffi.load("./example.dll")
-local add = lib:bind("add", {
-    args = { "i32", "i32" },
-    returns = "i32",
-})
+local add = lib:bind("add", "(i32, i32) -> i32")
 print(add(10, 20))
 ```
 
@@ -47,12 +44,44 @@ directory. Bare filenames follow platform search rules. Bound functions
 keep their library loaded even if the original handle is garbage collected.
 Calls are synchronous and block the calling thread.
 
+## Binding several exports
+
+Pass a table of export names and signatures to `ffi.load`. You can mix
+strings and table descriptors. The call returns only after every symbol
+and signature has been checked. Use a dot to call a bound function.
+
+```luau
+local lib = ffi.load("./example.dll", {
+    add = "(i32, i32) -> i32",
+    subtract = "(i32, i32) -> i32",
+    multiply = { args = { "i32", "i32" }, returns = "i32" },
+})
+print(lib.multiply(lib.add(3, 4), lib.subtract(5, 2))) -- 21
+```
+
+The handle still supports `lib:bind`. The name `bind` is reserved in a bulk
+declaration. To access an export named `bind`, use `lib:bind("bind", signature)`.
+Use brackets for names that aren't valid Luau identifiers.
+
 ## Declaring signatures
 
 `lib:bind(exportName, signature)` resolves the exact exported name and
-prepares a fixed-arity function. Use the library header to specify `args`
+prepares a fixed-arity function. String signatures have the form
+`(argument, ...) -> result`. Whitespace between tokens is optional. Put an
+ABI before the opening parenthesis to override the default. Examples include
+`system(bool) -> bool`, `() -> string`, and `(pointer, u8) -> void`.
+
+For the equivalent table form, use the library header to specify `args`
 (a dense array of up to 64 types, or `{}`) and `returns` (one type).
 The optional `abi` field selects the calling convention.
+
+```luau
+local add = lib:bind("add", { args = { "i32", "i32" }, returns = "i32", abi = "c" })
+```
+
+Both forms share type, ABI, and argument checks. Syntax errors report
+the symbol, one-based byte offset, and expected token. In strict Luau,
+an explicit `ffi.Bindings` annotation helps check a bulk declaration.
 
 | ABI | Availability |
 | --- | --- |
@@ -78,14 +107,13 @@ a fixed C ABI wrapper when needed.
 
 ### Structs by value
 
-Use `{ struct = { ... } }` to describe 1–32 scalar fields in declaration
+Use `struct{u8, f64, i16}` or `{ struct = { ... } }` to describe 1–32 scalar fields in declaration
 order. Values are arrays in that same order. libffi calculates C alignment
 and padding. Fields can be integers, floats, or booleans. Packed layouts,
 bitfields, unions, and nested types are unsupported.
 
 ```luau
-local record = { struct = { "u8", "f64", "i16" } }
-local adjust = lib:bind("adjust", { args = { record }, returns = record })
+local adjust = lib:bind("adjust", "(struct{u8, f64, i16}) -> struct{u8, f64, i16}")
 local result = adjust({ 7, 3.25, -4 })
 print(result[1], result[2], result[3]) -- 8, 6.5, -5
 ```
@@ -120,14 +148,16 @@ destructor. Never write through a pointer to a read-only string.
 
 ## Callbacks
 
-Use a callback descriptor in `args` and pass a Luau function directly.
+Nest a function signature in the argument list and pass a Luau function directly.
+For example, `(i32, (i32) -> i32) -> i32` takes an integer and a callback.
+You can also write `(i32, c(i32) -> i32) -> i32` or use a callback descriptor.
 The inner signature has its own optional `abi`. It accepts scalar arguments
 and a scalar or `void` result.
 
 ```luau
-local transform = { callback = { args = { "i32" }, returns = "i32" } }
+local transform: ffi.Callback = { callback = { args = { "i32" }, returns = "i32" } }
 local twice = lib:bind("twice", { args = { "i32", transform }, returns = "i32" })
-assert(twice(3, function(n) return n * 2 end) == 12)
+assert(twice(3, function(n: number) return n * 2 end) == 12)
 ```
 
 Callbacks must run synchronously on the calling thread and cannot yield.

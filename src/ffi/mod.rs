@@ -2,6 +2,7 @@
 //! respect pointer and callback lifetimes. A dynamic loader cannot verify either.
 mod callback;
 mod memory;
+mod parser;
 mod scalar;
 mod signature;
 
@@ -9,7 +10,9 @@ use std::{ffi::c_void, mem::MaybeUninit, rc::Rc};
 
 use libffi::raw;
 use libloading::Library;
-use mlua::{Error, Lua, MultiValue, Result, Table, UserData, UserDataMethods, Value};
+use mlua::{
+    Error, Function, Lua, MetaMethod, MultiValue, Result, Table, UserData, UserDataMethods, Value,
+};
 
 use callback::Callback;
 use memory::{Memory, Pins};
@@ -17,21 +20,43 @@ use signature::{Kind, Signature};
 
 type Export = unsafe extern "C" fn();
 
-struct Handle(Rc<Library>);
+struct Handle {
+    library: Rc<Library>,
+    bindings: Table,
+}
 
 pub fn module(lua: &Lua) -> Result<Table> {
     let module = lua.create_table()?;
     module.set("alloc", lua.create_function(Memory::alloc)?)?;
     module.set(
         "load",
-        lua.create_function(|_, path: String| {
+        lua.create_function(|lua, (path, specs): (String, Option<Table>)| {
             if path.is_empty() || path.contains('\0') {
                 return Err(Error::runtime("invalid FFI library path"));
             }
             // Loading alone can run arbitrary library initialization code.
             let lib = unsafe { Library::new(&path) }
                 .map_err(|e| Error::runtime(format!("cannot load library {path:?}: {e}")))?;
-            Ok(Handle(Rc::new(lib)))
+            let handle = Handle {
+                library: Rc::new(lib),
+                bindings: lua.create_table()?,
+            };
+            if let Some(specs) = specs {
+                specs.for_each(|name: Value, spec: Value| {
+                    let name = name
+                        .as_string()
+                        .ok_or_else(|| Error::runtime("FFI binding names must be strings"))?;
+                    let name = name.to_str()?;
+                    if &*name == "bind" {
+                        return Err(Error::runtime(
+                            "FFI binding name 'bind' is reserved for lib:bind",
+                        ));
+                    }
+                    let function = handle.bind(lua, &name, spec)?;
+                    handle.bindings.raw_set(&*name, function)
+                })?;
+            }
+            Ok(handle)
         })?,
     )?;
     Ok(module)
@@ -39,22 +64,38 @@ pub fn module(lua: &Lua) -> Result<Table> {
 
 impl UserData for Handle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("bind", |lua, handle, (name, spec): (String, Table)| {
-            if name.is_empty() || name.contains('\0') {
-                return Err(Error::runtime("invalid FFI symbol name"));
-            }
-            let signature = Signature::parse(&spec, false)?;
-            let library = handle.0.clone();
-            // The bound function keeps its library alive even after the handle is collected.
-            let function = unsafe { library.get::<Option<Export>>(name.as_bytes()) }
-                .map_err(|e| Error::runtime(format!("cannot resolve symbol {name:?}: {e}")))?
-                .lift_option()
-                .ok_or_else(|| Error::runtime(format!("null FFI symbol {name:?}")))?;
-            let function = *function;
-            lua.create_function(move |lua, values: MultiValue| {
-                signature.call(lua, function, &library, values)
-            })
+        methods.add_method("bind", |lua, handle, (name, spec): (String, Value)| {
+            handle.bind(lua, &name, spec)
         });
+        methods.add_meta_method(MetaMethod::Index, |_, handle, key: Value| {
+            handle.bindings.raw_get::<Value>(key)
+        });
+    }
+}
+
+impl Handle {
+    fn bind(&self, lua: &Lua, name: &str, spec: Value) -> Result<Function> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(Error::runtime("invalid FFI symbol name"));
+        }
+        let descriptor = match spec {
+            Value::Table(table) => Ok(table),
+            Value::String(text) => parser::parse(lua, &text.to_str()?),
+            _ => Err(Error::runtime("expected a signature string or table")),
+        };
+        let signature = descriptor
+            .and_then(|table| Signature::parse(&table, false))
+            .map_err(|e| Error::runtime(format!("invalid signature for {name:?}: {e}")))?;
+        let library = self.library.clone();
+        // The bound function keeps its library alive even after the handle is collected.
+        let function = unsafe { library.get::<Option<Export>>(name.as_bytes()) }
+            .map_err(|e| Error::runtime(format!("cannot resolve symbol {name:?}: {e}")))?
+            .lift_option()
+            .ok_or_else(|| Error::runtime(format!("null FFI symbol {name:?}")))?;
+        let function = *function;
+        lua.create_function(move |lua, values: MultiValue| {
+            signature.call(lua, function, &library, values)
+        })
     }
 }
 

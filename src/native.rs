@@ -25,6 +25,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+use crate::jit::Mode;
 use crate::resolution::{resolve_file, resolve_module};
 
 mod standard_library {
@@ -33,7 +34,16 @@ mod standard_library {
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "Usage: luauxtx [--allow-ffi] <script.luau> [-- <script arguments...>]\n\nRuns a trusted Luau script with async system, net, and Promise APIs.\n--allow-ffi enables native libraries, which bypass the Luau sandbox and may crash the runtime.";
+const USAGE: &str = "Usage: luauxtx [run] [options] <script.luau> [-- <script arguments...>]
+       luauxtx run <script.luau> [--native | --native-all | --no-native] [-- <args...>]
+
+  --native      Respect --!native and @native directives (default)
+  --native-all  Attempt native compilation of all eligible functions
+  --no-native   Disable native compilation
+  --allow-ffi   Enable native libraries (before the script only)
+
+Unsupported CPUs use the interpreter. Native libraries bypass the Luau sandbox
+and may crash the runtime.";
 
 #[derive(Clone)]
 struct ModuleLoader {
@@ -84,29 +94,63 @@ pub fn cli_main() {
 }
 
 fn run() -> AppResult<()> {
-    let mut arguments = env::args_os().skip(1).peekable();
-    let allow_ffi = arguments.next_if(|arg| arg == "--allow-ffi").is_some();
-    let Some(script) = arguments.next() else {
-        if allow_ffi {
+    let mut script = None;
+    let mut script_arguments = Vec::new();
+    let mut allow_ffi = false;
+    let mut run_command = false;
+    let mut mode = None;
+    let mut passthrough = false;
+    for argument in env::args_os().skip(1) {
+        if !passthrough && argument == "--" {
+            passthrough = true;
+            continue;
+        }
+        if !passthrough && (script.is_none() || run_command) {
+            let flag = match argument.to_str() {
+                Some("run") if script.is_none() && !run_command => {
+                    run_command = true;
+                    continue;
+                }
+                Some("--help" | "-h") if script.is_none() => {
+                    println!("{USAGE}");
+                    return Ok(());
+                }
+                Some("--allow-ffi") if script.is_none() => {
+                    allow_ffi = true;
+                    continue;
+                }
+                Some("--native") => Some(Mode::Directives),
+                Some("--native-all") => Some(Mode::All),
+                Some("--no-native") => Some(Mode::Disabled),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                if mode.replace(flag).is_some_and(|previous| previous != flag) {
+                    return Err("conflicting native compilation options".into());
+                }
+                continue;
+            }
+        }
+        if script.is_none() {
+            script = Some(absolute_path(PathBuf::from(argument))?);
+        } else {
+            script_arguments.push(argument.to_string_lossy().into_owned());
+        }
+    }
+    let Some(script) = script else {
+        if allow_ffi || run_command || mode.is_some() {
             return Err(USAGE.into());
         }
         println!("{USAGE}");
         return Ok(());
     };
-    if script == "--help" || script == "-h" {
-        println!("{USAGE}");
-        return Ok(());
+    if matches!(mode, Some(Mode::Directives | Mode::All)) && !Mode::supported() {
+        eprintln!("luauxtx: native compilation unavailable, using the interpreter");
     }
-
-    let script = absolute_path(PathBuf::from(script))?;
-    let script_arguments: Vec<String> = arguments
-        .filter(|argument| argument != "--")
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
 
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let local = LocalSet::new();
-    let lua = Lua::new();
+    let lua = mode.unwrap_or(Mode::Directives).new_vm()?;
     install_host_apis(&lua, &script, &script_arguments, allow_ffi)?;
     crate::gfx::execute(&lua, &runtime, async {
         let result = local.run_until(execute_entry(&lua, &script, &script_arguments)).await;
@@ -1095,6 +1139,61 @@ mod tests {
         assert!(!from.exists());
         // Ordinary resolution/filesystem errors are still reported normally.
         assert_eq!(rename_path(&from, &to).await.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_modes_select_real_execution_frames() {
+        // Inspect the caller via Luau's VM API, independently of the requested mode.
+        unsafe extern "C-unwind" fn running(state: *mut mlua::lua_State) -> i32 {
+            unsafe {
+                let native = mlua::ffi::lua_incustomexecution(state, 1);
+                mlua::ffi::lua_pushboolean(state, native);
+            }
+            1
+        }
+
+        let root = env::temp_dir().join(format!("luauxtx-jit-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        // Capture the probe locally. A mutable global lookup in the measured
+        // function can make Luau exit native execution before we sample it.
+        let mixed = r#"
+            local probe = running
+            @native
+            local function marked() return probe() end
+            local function plain() return probe() end
+            return {marked, plain}
+        "#;
+        fs::write(root.join("mixed.luau"), mixed).unwrap();
+        fs::write(
+            root.join("marked.luau"),
+            "--!native\nlocal probe = running\nreturn function() return probe() end",
+        ).unwrap();
+        for mode in [Mode::Disabled, Mode::Directives, Mode::All] {
+            let lua = mode.new_vm().unwrap();
+            install_host_apis(&lua, &root.join("entry.luau"), &[], false).unwrap();
+            let probe = unsafe { lua.create_c_function(running) }.unwrap();
+            lua.globals().set("running", probe.clone()).unwrap();
+            let marked = Mode::supported() && mode != Mode::Disabled;
+            let plain = Mode::supported() && mode == Mode::All;
+            let cold = lua.load("local probe = ...; return probe()")
+                .call::<bool>(probe)
+                .unwrap();
+            assert_eq!(cold, plain, "{mode:?} cold chunk");
+            let check = lua.load(mixed).call::<Table>(()).unwrap();
+            for (i, expected) in [(1, marked), (2, plain)] {
+                let f = check.get::<Function>(i).unwrap();
+                assert_eq!(f.call::<bool>(()).unwrap(), expected, "{mode:?} function {i}");
+            }
+            let actual: (bool, bool, bool, bool) = lua.load(r#"
+                local funcs = require("./mixed")
+                local fake = "--!native @native"
+                local probe = running
+                local function plain() return probe() end
+                return funcs[1](), funcs[2](), require("./marked")(), plain()
+            "#).call(()).unwrap();
+            assert_eq!(actual, (marked, plain, marked, plain), "{mode:?}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -7,7 +7,7 @@ use mlua::{Error, Result, Table, Value};
 use super::scalar::Scalar;
 
 pub const MAX_FIELDS: usize = 32;
-const MAX_ARGS: usize = 64;
+pub const MAX_ARGS: usize = 64;
 
 pub struct Signature {
     pub cif: Cif,

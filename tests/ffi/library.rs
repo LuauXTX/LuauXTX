@@ -7,6 +7,16 @@ pub extern "C" fn add(a: i32, b: i32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn subtract(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn multiply(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn invert(value: bool) -> bool {
     !value
 }

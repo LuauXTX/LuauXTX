@@ -10,6 +10,8 @@ pub mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod ffi;
 
+mod jit;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod resolution;
 
@@ -25,7 +27,7 @@ pub use native::cli_main;
 /// rendered as strings so this minimal portable entrypoint has no JS-specific
 /// types in its public API.
 pub fn run(source: &str) -> Result<String, String> {
-    let lua = mlua::Lua::new();
+    let lua = jit::Mode::Directives.new_vm().map_err(|error| error.to_string())?;
     let native = lua.create_table().map_err(|error| error.to_string())?;
     run_with_host(&lua, source, native)
 }

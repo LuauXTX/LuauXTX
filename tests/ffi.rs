@@ -31,6 +31,12 @@ fn cli() -> Command {
 fn ffi_requires_leading_permission() {
     run(cli().arg("tests/ffi/denied.luau"));
     run(cli().args(["tests/ffi/denied.luau", "--", "--allow-ffi"]));
+    run(cli().args([
+        "run",
+        "tests/ffi/denied.luau",
+        "--native-all",
+        "--allow-ffi",
+    ]));
 }
 
 #[test]
@@ -55,5 +61,11 @@ fn native_library() {
             .arg(&library)
             .arg(env::consts::ARCH)
             .current_dir(&dir.0));
+    }
+    for mode in ["--native-all", "--no-native"] {
+        run(cli()
+            .args(["run", "--allow-ffi", "tests/ffi/native.luau", mode, "--"])
+            .arg(&library)
+            .arg(env::consts::ARCH));
     }
 }

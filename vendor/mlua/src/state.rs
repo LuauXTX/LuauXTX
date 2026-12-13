@@ -203,6 +203,8 @@ pub enum GcMode {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct LuaOptions {
+    #[cfg(feature = "luau-jit")]
+    pub(crate) jit_compiler: Option<JitCompiler>,
     /// Catch Rust panics when using [`pcall`]/[`xpcall`].
     ///
     /// If disabled, wraps these functions and automatically resumes panic if found.
@@ -237,10 +239,24 @@ impl LuaOptions {
     /// Returns a new instance of `LuaOptions` with default parameters.
     pub const fn new() -> Self {
         LuaOptions {
+            #[cfg(feature = "luau-jit")]
+            jit_compiler: Some(ffi::luau_codegen_compile),
             catch_rust_panics: true,
             #[cfg(feature = "async")]
             thread_pool_size: 0,
         }
+    }
+
+    /// Selects the Luau codegen entrypoint, or disables codegen creation entirely.
+    ///
+    /// # Safety
+    /// The compiler must accept a loaded Luau function at the given stack index,
+    /// preserve the stack and never retain the state or unwind across the call.
+    #[cfg(feature = "luau-jit")]
+    #[must_use]
+    pub unsafe fn jit_compiler(mut self, compiler: Option<JitCompiler>) -> Self {
+        self.jit_compiler = compiler;
+        self
     }
 
     /// Sets [`catch_rust_panics`] option.
@@ -263,6 +279,9 @@ impl LuaOptions {
         self
     }
 }
+
+#[cfg(feature = "luau-jit")]
+pub(crate) type JitCompiler = unsafe extern "C-unwind" fn(*mut ffi::lua_State, c_int);
 
 /// Luau JIT options
 #[cfg(any(feature = "luau-jit", doc))]

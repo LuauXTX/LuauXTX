@@ -344,9 +344,7 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
         ffi::lua_call(state, 3, 1);
 
         #[cfg(feature = "luau-jit")]
-        if ffi::luau_codegen_supported() != 0 {
-            ffi::luau_codegen_compile(state, -1);
-        }
+        crate::state::ExtraData::compile_jit(state);
 
         // Store in the registry
         ffi::lua_pushvalue(state, -1);
@@ -395,9 +393,7 @@ unsafe fn init_userdata_metatable_newindex(state: *mut ffi::lua_State) -> Result
         ffi::lua_call(state, 2, 1);
 
         #[cfg(feature = "luau-jit")]
-        if ffi::luau_codegen_supported() != 0 {
-            ffi::luau_codegen_compile(state, -1);
-        }
+        crate::state::ExtraData::compile_jit(state);
 
         // Store in the registry
         ffi::lua_pushvalue(state, -1);

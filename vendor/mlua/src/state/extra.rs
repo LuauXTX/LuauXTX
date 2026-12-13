@@ -99,6 +99,8 @@ pub(crate) struct ExtraData {
     pub(super) compiler: Option<Compiler>,
     #[cfg(feature = "luau-jit")]
     pub(super) enable_jit: bool,
+    #[cfg(feature = "luau-jit")]
+    pub(super) jit_compiler: Option<super::JitCompiler>,
     #[cfg(feature = "luau")]
     pub(crate) mem_categories: Vec<std::ffi::CString>,
 }
@@ -204,6 +206,8 @@ impl ExtraData {
             compiler: None,
             #[cfg(feature = "luau-jit")]
             enable_jit: true,
+            #[cfg(feature = "luau-jit")]
+            jit_compiler: Some(ffi::luau_codegen_compile),
             #[cfg(feature = "luau")]
             running_gc: false,
             #[cfg(feature = "luau")]
@@ -222,6 +226,17 @@ impl ExtraData {
             collect_garbage: false,
         });
         self.weak.write(WeakLua(XRc::downgrade(raw)));
+    }
+
+    #[cfg(feature = "luau-jit")]
+    pub(crate) unsafe fn compile_jit(state: *mut ffi::lua_State) {
+        let extra = Self::get(state);
+        if !extra.is_null() && (*extra).enable_jit
+            && let Some(compile) = (*extra).jit_compiler
+            && ffi::luau_codegen_supported() != 0
+        {
+            compile(state, -1);
+        }
     }
 
     pub(crate) unsafe fn get(state: *mut ffi::lua_State) -> *mut Self {

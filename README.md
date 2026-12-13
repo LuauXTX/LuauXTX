@@ -47,7 +47,15 @@ print(path.join("src", "main.luau"))
 
 ```bash
 cargo run -- examples/hello.luau world
+luauxtx run main.luau --native
+luauxtx run main.luau --native-all
+luauxtx run main.luau --no-native
 ```
+
+On supported x86-64 and ARM64 systems, LuauXTX uses Luau's native code
+generator for files marked `--!native` and functions marked `@native` by
+default. Use `--native-all` to try compiling every eligible function or
+`--no-native` for the interpreter. See the [JIT guide and benchmarks](docs/jit.md).
 
 ## Browser build
 
@@ -162,6 +170,14 @@ shared objects, and macOS dynamic libraries. The native CLI requires explicit
 permission with `luauxtx --allow-ffi script.luau`. **Native libraries bypass
 the Luau sandbox and may crash the runtime.** Enable FFI only for trusted
 scripts, dependencies, and libraries.
+
+```luau
+local ffi = require("@xtx/ffi")
+local lib = ffi.load("./example.dll", { add = "(i32, i32) -> i32" })
+print(lib.add(10, 20))
+local twice = lib:bind("twice", "(i32, (i32) -> i32) -> i32")
+print(twice(3, function(n: number) return n * 2 end))
+```
 
 See the [FFI guide](docs/ffi.md) for signatures, memory, and callback lifetimes
 and a [runnable example](examples/ffi.luau).

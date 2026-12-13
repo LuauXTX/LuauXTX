@@ -12,6 +12,46 @@ end
 fails("cannot load library", ffi.load, path .. ".missing")
 fails("invalid FFI library path", ffi.load, path .. "\0")
 local lib = ffi.load(path)
+local bulk = ffi.load(path, {
+    add = " ( i32,\n i32 ) -> i32 ",
+    twice = "(i32, c(i32)->i32) -> i32",
+    tiny = {args = {"i8"}, returns = "i8"},
+    greeting = "()->string",
+    invert = "system(bool) -> bool",
+    adjust = "(struct{u8,f64,i16}) -> struct{u8, f64, i16}",
+    store = "(pointer,u8)->void",
+})
+assert(bulk.add(4, 5) == 9 and bulk.tiny(-128) == -128)
+assert(bulk.greeting() == "hello" and bulk.invert(false))
+assert(bulk:bind("scale", "(f32,f64)->f64")(0.5, 3) == 1.5)
+assert(bulk.adjust({7,3.25,-4})[3] == -5)
+assert(bulk.twice(4, function(n) return n * 2 end) == 16)
+fails("short callback error", bulk.twice, 1, function() error("short callback error") end)
+local block = ffi.alloc(1)
+bulk.store(block, 42)
+assert(block:read(0,1) == "*")
+block:free()
+fails("freed", bulk.store, block, 0)
+local keep = bulk.add
+bulk = nil
+collectgarbage("collect")
+assert(keep(8, 9) == 17)
+fails("cannot resolve symbol", ffi.load, path, {missing_symbol="()->void"})
+fails("binding names", ffi.load, path, {"()->void"})
+fails("reserved", ffi.load, path, {bind="()->void"})
+fails("signature string or table", ffi.load, path, {add=42})
+fails("invalid signature for \"add\"", ffi.load, path, {add="(x)->void"})
+fails("byte 6: expected ',' or ')'", lib.bind, lib, "add", "(i32 i32)->i32")
+for _, bad in {"", "(i32 i32)->i32", "(i32,)->void", "(i32", "() i32", "()->",
+    "()->i32 junk", "((i32)->i32 -> i32", "(struct{i8,})->void", "(i32)->() ->i32",
+    "(((i32)->i32)->i32)->void", "()->☃"} do
+    fails("FFI signature at byte", lib.bind, lib, "add", bad)
+end
+fails("invalid FFI scalar", lib.bind, lib, "add", "(void)->i32")
+fails("unsupported FFI abi", lib.bind, lib, "add", "unknown(i32)->i32")
+fails("exceeds 64", lib.bind, lib, "add", "(" .. string.rep("i32,",64) .. "i32)->i32")
+fails("exceeds 32", lib.bind, lib, "add", "()->struct{" .. string.rep("u8,",32) .. "u8}")
+fails("non-callback", lib.bind, lib, "add", "(" .. string.rep("(",10000))
 local function bind(name, args, result, abi)
     return lib:bind(name, { args = args, returns = result, abi = abi })
 end
