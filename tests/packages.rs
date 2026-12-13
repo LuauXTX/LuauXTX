@@ -146,6 +146,7 @@ fn unknown_native_prefix_never_falls_back_to_files_or_packages() {
     )
     .unwrap();
     p.failure("require('@luauxtx/missing')", "unknown native module");
+    p.failure("require('@xtx/missing')", "unknown native module");
     p.failure("require('@luauxtx/system/../fs')", "unknown native module");
 }
 

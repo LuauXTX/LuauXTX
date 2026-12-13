@@ -21,7 +21,9 @@ names follow their path, so `lib/system/path.luau` is loaded with
 `require("@luauxtx/system/path")` and `lib/crypto/base64.luau` is loaded with
 `require("@luauxtx/crypto/base64")`. `@luauxtx/` is a virtual native namespace;
 it is not a directory under `lib/`. For example, `@luauxtx/gfx` maps to
-`lib/gfx.luau`.
+`lib/gfx.luau`. The shorter `@xtx/` prefix works for every built-in and shares
+the same cache. For example, `require("@xtx/system/fs")` returns the same table
+as `require("@luauxtx/system/fs")`.
 Directory modules can use `init.luau`, such as `lib/json/init.luau` for
 `require("@luauxtx/json")`. The build rejects duplicate module names.
 
@@ -142,7 +144,7 @@ Unprefixed native names are compatibility fallbacks. For example,
 `require("system/fs")` first checks for `system/fs.luau`, `system/fs.lua`, or
 `system/fs/init.luau`/`init.lua` relative to the importing file; a matching local
 module wins. If no local file matches, it loads the native module. Explicit
-`@luauxtx/...` imports bypass local files and packages and share the same native
+`@luauxtx/...` and `@xtx/...` imports bypass local files and packages and share the same native
 cache as an unshadowed compatibility import. Unknown native names produce an
 error without falling back to the filesystem. Native modules use the explicit
 prefix for their own dependencies too.
@@ -152,6 +154,17 @@ synchronously while loading, so asynchronous work belongs in exported
 functions or in a promise returned by the module.
 
 This runtime runs trusted local code. Its file APIs are not sandboxed.
+
+## Native FFI
+
+Use `require("@xtx/ffi")` to call exported functions in Windows DLLs, Linux
+shared objects, and macOS dynamic libraries. The native CLI requires explicit
+permission with `luauxtx --allow-ffi script.luau`. **Native libraries bypass
+the Luau sandbox and may crash the runtime.** Enable FFI only for trusted
+scripts, dependencies, and libraries.
+
+See the [FFI guide](docs/ffi.md) for signatures, memory, and callback lifetimes
+and a [runnable example](examples/ffi.luau).
 
 ## Native 2D graphics
 
@@ -218,7 +231,7 @@ for modules inside `outer`; otherwise they find the project's shared packages.
 An exported function keeps its defining module's resolution context when
 called later, including from a timer or callback.
 
-Use `@luauxtx/...` to select native modules unambiguously. Legacy native aliases
+Use `@luauxtx/...` or `@xtx/...` to select native modules unambiguously. Legacy native aliases
 prefer a matching relative file, then fall back to the native module. Other bare
 names continue to use installed package maps. Relative
 imports (`./module`, `../module`), absolute paths, `.lua`/`.luau` extension

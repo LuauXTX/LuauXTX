@@ -33,7 +33,7 @@ mod standard_library {
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "Usage: luauxtx <script.luau> [-- <script arguments...>]\n\nRuns a trusted Luau script with async system, net, and Promise APIs.";
+const USAGE: &str = "Usage: luauxtx [--allow-ffi] <script.luau> [-- <script arguments...>]\n\nRuns a trusted Luau script with async system, net, and Promise APIs.\n--allow-ffi enables native libraries, which bypass the Luau sandbox and may crash the runtime.";
 
 #[derive(Clone)]
 struct ModuleLoader {
@@ -84,8 +84,12 @@ pub fn cli_main() {
 }
 
 fn run() -> AppResult<()> {
-    let mut arguments = env::args_os().skip(1);
+    let mut arguments = env::args_os().skip(1).peekable();
+    let allow_ffi = arguments.next_if(|arg| arg == "--allow-ffi").is_some();
     let Some(script) = arguments.next() else {
+        if allow_ffi {
+            return Err(USAGE.into());
+        }
         println!("{USAGE}");
         return Ok(());
     };
@@ -103,7 +107,7 @@ fn run() -> AppResult<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let local = LocalSet::new();
     let lua = Lua::new();
-    install_host_apis(&lua, &script, &script_arguments)?;
+    install_host_apis(&lua, &script, &script_arguments, allow_ffi)?;
     crate::gfx::execute(&lua, &runtime, async {
         let result = local.run_until(execute_entry(&lua, &script, &script_arguments)).await;
         local.await;
@@ -127,9 +131,12 @@ async fn execute_entry(lua: &Lua, path: &Path, arguments: &[String]) -> LuaResul
         .await
 }
 
-fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String]) -> LuaResult<()> {
+fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allow_ffi: bool) -> LuaResult<()> {
     let globals = lua.globals();
     let native = create_native_api(lua)?;
+    if allow_ffi {
+        native.set("ffi", crate::ffi::module(lua)?)?;
+    }
     let process = lua.create_table()?;
     let executable = env::args().next().unwrap_or_else(|| "luauxtx".to_owned());
     let argv = lua.create_table()?;
@@ -898,7 +905,7 @@ fn settle(result: LuaResult<()>) {
 
 fn create_require(lua: &Lua, base_directory: PathBuf, loader: ModuleLoader) -> LuaResult<Function> {
     lua.create_function(move |lua, specifier: String| {
-        if let Some(name) = specifier.strip_prefix("@luauxtx/") {
+        if let Some(name) = crate::builtin_name(&specifier) {
             if standard_library_source(name).is_none() {
                 return Err(LuaError::RuntimeError(format!("unknown native module {specifier:?}; no matching module in lib/")));
             }
@@ -906,7 +913,7 @@ fn create_require(lua: &Lua, base_directory: PathBuf, loader: ModuleLoader) -> L
         }
         if standard_library_source(&specifier).is_some() {
             // Compatibility aliases yield to a file relative to the importer.
-            // Explicit @luauxtx/ imports always bypass local files and packages.
+            // Explicit native prefixes always bypass local files and packages.
             if let Some(path) = resolve_file(&base_directory.join(&specifier)).map_err(LuaError::RuntimeError)? {
                 return execute_module(lua, &path, loader.clone());
             }
@@ -1120,7 +1127,7 @@ mod tests {
         fs::write(root.join("answer.luau"), "return 42").unwrap();
 
         let lua = Lua::new();
-        install_host_apis(&lua, &entry, &[]).unwrap();
+        install_host_apis(&lua, &entry, &[], false).unwrap();
         let require: Function = lua.globals().get("require").unwrap();
         let value: Value = require.call("./modules/value").unwrap();
 
@@ -1132,7 +1139,7 @@ mod tests {
     fn require_loads_embedded_standard_library_modules() {
         let lua = Lua::new();
         let script = PathBuf::from("standard-library-test.luau");
-        install_host_apis(&lua, &script, &[]).unwrap();
+        install_host_apis(&lua, &script, &[], false).unwrap();
 
         let uses_embedded_modules: bool = lua
             .load("return require('async/promise') == Promise and require('system/fs') == fs")
@@ -1160,7 +1167,7 @@ mod tests {
         let value: String = local
             .run_until(async {
                 let lua = Lua::new();
-                install_host_apis(&lua, &script, &[])?;
+                install_host_apis(&lua, &script, &[], false)?;
                 lua.load(&source).eval_async().await
             })
             .await
@@ -1178,7 +1185,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 1024];
-            socket.read(&mut request).await.unwrap();
+            assert!(socket.read(&mut request).await.unwrap() > 0);
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
@@ -1192,7 +1199,7 @@ mod tests {
             .run_until(async {
                 let lua = Lua::new();
                 let script = PathBuf::from("http-test.luau");
-                install_host_apis(&lua, &script, &[])?;
+                install_host_apis(&lua, &script, &[], false)?;
                 lua.load(format!(
                     "local response = http.fetch('http://{address}/'):await()\nassert(response.ok)\nreturn response:text()"
                 ))
@@ -1214,7 +1221,7 @@ mod tests {
             .run_until(async {
                 let lua = Lua::new();
                 let script = PathBuf::from("http-server-test.luau");
-                install_host_apis(&lua, &script, &[])?;
+                install_host_apis(&lua, &script, &[], false)?;
                 let port: u16 = lua
                     .load(
                         "local http = require('net/http/server')\nlocal Router = require('net/http/router')\nlocal app = Router.new()\napp:get('/users/:id', function(req, res) res:json({ id = req.params.id }) end)\nreturn http.createServer(app):listen(0)",
@@ -1250,7 +1257,7 @@ mod tests {
             .run_until(async {
                 let lua = Lua::new();
                 let script = PathBuf::from("websocket-test.luau");
-                install_host_apis(&lua, &script, &[])?;
+                install_host_apis(&lua, &script, &[], false)?;
                 lua.load(
                     "local websocket = require('net/websocket')\nlocal port = websocket.listen(0, function(socket)\n    socket:receive():andThen(function(message) socket:send('echo:' .. message.data) end)\nend)\nlocal client = websocket.connect('ws://127.0.0.1:' .. port):await()\nclient:send('hello'):await()\nreturn client:receive():await().data",
                 )
@@ -1270,7 +1277,7 @@ mod tests {
             .run_until(async {
                 let lua = Lua::new();
                 let script = PathBuf::from("network-api-test.luau");
-                install_host_apis(&lua, &script, &[])?;
+                install_host_apis(&lua, &script, &[], false)?;
                 lua.load(
                     "local tcp = require('net/tcp')\nlocal udp = require('net/udp')\nlocal dns = require('net/dns')\nlocal tcp_port = tcp.listen(0, function(socket) socket:receive():andThen(function(data) socket:send('echo:' .. data) end) end)\nlocal client = tcp.connect('127.0.0.1', tcp_port):await()\nclient:send('hello'):await()\nlocal tcp_result = client:receive():await()\nlocal receiver = udp.bind(0)\nlocal sender = udp.bind(0)\nsender:send('ping', '127.0.0.1', receiver.port):await()\nlocal udp_result = receiver:receive():await().data\nlocal addresses = dns.lookup('localhost'):await()\nassert(#addresses > 0)\nreturn tcp_result .. ':' .. udp_result",
                 )
@@ -1286,7 +1293,7 @@ mod tests {
     fn loads_new_namespaced_library_modules() {
         let lua = Lua::new();
         let script = PathBuf::from("namespaced-library-test.luau");
-        install_host_apis(&lua, &script, &[]).unwrap();
+        install_host_apis(&lua, &script, &[], false).unwrap();
 
         let valid: bool = lua
             .load(

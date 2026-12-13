@@ -1,0 +1,155 @@
+# Native libraries in LuauXTX
+
+**Native libraries bypass the Luau sandbox and may crash the runtime.** Loading
+a library can execute code before you call any exports. Enable FFI only when
+you trust the script, all its dependencies, and the libraries they load.
+
+The native CLI disables FFI by default. Put `--allow-ffi` **before** the entry
+script. Permission applies to the entire VM, including imported packages.
+Passing the flag as a script argument has no effect on permissions. The browser
+and the standalone `run` host do not provide FFI. Disabling this module does
+not isolate scripts from the CLI's other system and process APIs.
+
+## Try the example
+
+From the repository root, build the [test library](../tests/ffi/library.rs)
+with the same architecture as the runtime. Use the command for your platform.
+
+| Platform | Build command |
+| --- | --- |
+| Windows | `rustc --edition=2024 --crate-type=cdylib tests/ffi/library.rs -o example.dll` |
+| Linux | `rustc --edition=2024 --crate-type=cdylib tests/ffi/library.rs -o example.so` |
+| macOS | `rustc --edition=2024 --crate-type=cdylib tests/ffi/library.rs -o example.dylib` |
+
+Run [examples/ffi.luau](../examples/ffi.luau), replacing the extension as needed.
+
+```sh
+cargo run -- --allow-ffi examples/ffi.luau -- ./example.dll
+```
+
+The example prints `30` and `12`. With an installed CLI, use
+`luauxtx --allow-ffi examples/ffi.luau -- ./example.dll`. You can replace
+the library with your own C ABI exports without rebuilding LuauXTX.
+
+```luau
+local ffi = require("@xtx/ffi") -- also available as @luauxtx/ffi
+local lib = ffi.load("./example.dll")
+local add = lib:bind("add", {
+    args = { "i32", "i32" },
+    returns = "i32",
+})
+print(add(10, 20))
+```
+
+`ffi.load(path)` uses the platform loader. Prefer an absolute path to a
+trusted file. A path starting with `./` is relative to the process working
+directory. Bare filenames follow platform search rules. Bound functions
+keep their library loaded even if the original handle is garbage collected.
+Calls are synchronous and block the calling thread.
+
+## Declaring signatures
+
+`lib:bind(exportName, signature)` resolves the exact exported name and
+prepares a fixed-arity function. Use the library header to specify `args`
+(a dense array of up to 64 types, or `{}`) and `returns` (one type).
+The optional `abi` field selects the calling convention.
+
+| ABI | Availability |
+| --- | --- |
+| `"c"` or `"cdecl"` | Default platform C ABI |
+| `"system"` | Platform system ABI, including stdcall on 32-bit x86 Windows |
+| `"stdcall"` | 32-bit x86 Windows |
+| `"win64"` | x86-64 |
+| `"sysv64"` | x86-64 Unix |
+
+Unsupported conventions raise an error. Variadic functions, C++ member
+functions, and exceptions crossing the ABI boundary are unsupported. Expose
+a fixed C ABI wrapper when needed.
+
+| Type | Luau representation |
+| --- | --- |
+| `i8`, `u8`, `i16`, `u16`, `i32`, `u32` | Integer in the declared signed or unsigned range |
+| `i64`, `u64` | Integer or exact decimal string. Use strings outside ±9,007,199,254,740,991. Results outside this range are strings. |
+| `f32`, `f64` | Number, rounded to the declared precision |
+| `bool` | Boolean for a one-byte C boolean. Use `i32` for a 32-bit Windows BOOL. |
+| `string` | Read-only NUL-terminated byte string. Embedded NULs in arguments are rejected. A returned string is copied immediately, and NULL becomes `nil`. |
+| `pointer` | Managed memory, an opaque returned pointer, or `nil` for NULL. Numeric addresses are rejected. |
+| `void` | Return only. Produces zero Luau results. |
+
+### Structs by value
+
+Use `{ struct = { ... } }` to describe 1–32 scalar fields in declaration
+order. Values are arrays in that same order. libffi calculates C alignment
+and padding. Fields can be integers, floats, or booleans. Packed layouts,
+bitfields, unions, and nested types are unsupported.
+
+```luau
+local record = { struct = { "u8", "f64", "i16" } }
+local adjust = lib:bind("adjust", { args = { record }, returns = record })
+local result = adjust({ 7, 3.25, -4 })
+print(result[1], result[2], result[3]) -- 8, 6.5, -5
+```
+
+## Memory and pointers
+
+`ffi.alloc(byteCount)` allocates 1 byte to 64 MiB of zeroed memory. Reads
+and writes use zero-based byte offsets and binary Luau strings.
+
+```luau
+local store = lib:bind("store", { args = { "pointer", "u8" }, returns = "void" })
+local bytes = ffi.alloc(4)
+bytes:write(1, "B\0D")
+store(bytes, 65)
+assert(bytes:read(0, 4) == "AB\0D")
+bytes:free()
+```
+
+Out-of-bounds access, double free, and use after free raise errors. Garbage
+collection releases unreferenced allocations. Memory stays borrowed for
+the duration of a native call. A callback cannot access or free that memory
+through Luau during the call. A pointer returned into a supplied allocation
+keeps it alive and becomes invalid after explicit free.
+
+Native code **must** respect buffer lengths. The runtime cannot check native
+loads or stores. Treat input memory and strings as borrowed for the call.
+A returned `string` must remain readable and NUL-terminated until copied.
+For library-owned resources use `pointer` and follow the library's lifetime
+and release rules. Opaque pointers can be passed back to native functions.
+LuauXTX cannot detect when a library frees them or automatically call its
+destructor. Never write through a pointer to a read-only string.
+
+## Callbacks
+
+Use a callback descriptor in `args` and pass a Luau function directly.
+The inner signature has its own optional `abi`. It accepts scalar arguments
+and a scalar or `void` result.
+
+```luau
+local transform = { callback = { args = { "i32" }, returns = "i32" } }
+local twice = lib:bind("twice", { args = { "i32", transform }, returns = "i32" })
+assert(twice(3, function(n) return n * 2 end) == 12)
+```
+
+Callbacks must run synchronously on the calling thread and cannot yield.
+**Never use an API that stores a callback or calls it after returning.**
+The executable callback is released when the outer call ends. A callback
+error or wrong-thread invocation returns zero to native code for a non-void
+result and raises a Luau error after the native function returns. A wrong-thread
+invocation never enters the VM.
+
+## Handling errors
+
+Use `pcall` for loader errors, missing symbols, malformed signatures,
+argument errors, and callback failures.
+
+```luau
+local ok, err = pcall(function()
+    lib:bind("missing_export", { args = {}, returns = "void" })
+end)
+if not ok then print(err) end
+```
+
+The loader cannot verify that a valid declaration matches the native export.
+A wrong ABI, invalid pointer, or native fault can terminate the process even
+inside `pcall`. Run `cargo test --locked -p luauxtx --test ffi` to compile
+a temporary shared library and exercise the CLI and example on your system.

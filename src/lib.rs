@@ -8,6 +8,9 @@
 pub mod native;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod ffi;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod resolution;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,11 +34,15 @@ mod standard_library {
     include!(concat!(env!("OUT_DIR"), "/standard_library.rs"));
 }
 
+fn builtin_name(specifier: &str) -> Option<&str> {
+    specifier.strip_prefix("@luauxtx/").or_else(|| specifier.strip_prefix("@xtx/"))
+}
+
 /// Execute Luau with embedded standard-library modules and caller-supplied host bindings.
 pub fn run_with_host(lua: &mlua::Lua, source: &str, native: mlua::Table) -> Result<String, String> {
     let cache = lua.create_table().map_err(|error| error.to_string())?;
     let require = lua.create_function(move |lua, name: String| {
-        let name = name.strip_prefix("@luauxtx/").unwrap_or(&name);
+        let name = builtin_name(&name).unwrap_or(&name);
         let cached: mlua::Value = cache.raw_get(name)?;
         if !matches!(cached, mlua::Value::Nil) { return Ok(cached); }
         let module = standard_library::STANDARD_LIBRARY.iter().find_map(|(module, source)| (*module == name).then_some(*source))
@@ -57,7 +64,8 @@ pub fn run_with_host(lua: &mlua::Lua, source: &str, native: mlua::Table) -> Resu
 mod namespace_tests {
     #[test]
     fn portable_host_uses_the_same_native_namespace_and_cache() {
-        assert_eq!(super::run("local t = require('@luauxtx/async/task'); assert(t == require('async/task')); return 'ok'").unwrap(),"ok");
+        assert_eq!(super::run("local t = require('@luauxtx/async/task'); assert(t == require('async/task') and t == require('@xtx/async/task')); return 'ok'").unwrap(),"ok");
+        assert!(super::run("require('@xtx/ffi')").unwrap_err().contains("--allow-ffi"));
         assert!(super::run("require('@luauxtx/missing')").unwrap_err().contains("unknown built-in module"));
     }
 }

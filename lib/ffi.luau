@@ -1,0 +1,3 @@
+local native = ...
+assert(native.ffi, "@luauxtx/ffi requires the native CLI with --allow-ffi")
+return native.ffi

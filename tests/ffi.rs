@@ -1,0 +1,59 @@
+//! Run the real CLI against a freshly built native library on each host.
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?} failed ({})\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_luauxtx"))
+}
+
+#[test]
+fn ffi_requires_leading_permission() {
+    run(cli().arg("tests/ffi/denied.luau"));
+    run(cli().args(["tests/ffi/denied.luau", "--", "--allow-ffi"]));
+}
+
+#[test]
+fn native_library() {
+    let dir = TempDir(env::temp_dir().join(format!("luauxtx ffi {}", uuid::Uuid::new_v4())));
+    fs::create_dir(&dir.0).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let library = dir.0.join(format!("fixture{}", env::consts::DLL_SUFFIX));
+    run(
+        Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .current_dir(&dir.0)
+            .args(["--edition=2024", "--crate-type=cdylib"])
+            .arg(root.join("tests/ffi/library.rs"))
+            .arg("-o")
+            .arg(&library),
+    );
+    for script in ["tests/ffi/native.luau", "examples/ffi.luau"] {
+        run(cli()
+            .arg("--allow-ffi")
+            .arg(root.join(script))
+            .arg("--")
+            .arg(&library)
+            .arg(env::consts::ARCH)
+            .current_dir(&dir.0));
+    }
+}
