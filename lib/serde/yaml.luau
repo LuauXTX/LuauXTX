@@ -1,151 +1,138 @@
-local yaml = {}
+--!strict
+-- Block mappings and sequences with scalar values, not the full YAML grammar.
+local json = require("@luauxtx/serde/json")
+local yaml = { null = json.null }
+type Node = { [any]: any }
+type Frame = { indent: number, node: Node, array: boolean? }
 
--- ==========================================
--- HELPER FUNCTIONS
--- ==========================================
 local function trim(s: string): string
-	return s:match("^%s*(.-)%s*$")
+    return s:match("^%s*(.-)%s*$") or ""
 end
 
-local function countIndent(s: string): number
-	local _, count = s:find("^%s*")
-	return count or 0
+-- Recognize comments and mapping separators only outside quoted scalars.
+local function scan(s: string): (string, number?)
+    local quote, escaped = "", false
+    local colon: number? = nil
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if escaped then
+            escaped = false
+        elseif quote == '"' and c == "\\" then
+            escaped = true
+        elseif quote ~= "" then
+            if c == quote then quote = "" end
+        elseif c == "#" and (i == 1 or s:sub(i - 1, i - 1):match("%s")) then
+            return trim(s:sub(1, i - 1)), colon
+        elseif (c == '"' or c == "'") and (i == 1 or s:sub(i - 1, i - 1):match("%s")) then
+            quote = c
+        elseif c == ":" and not colon and (i == #s or s:sub(i + 1, i + 1):match("%s")) then
+            colon = i
+        end
+    end
+    if quote ~= "" then error("yaml.decode: unterminated string", 0) end
+    return s, colon
 end
 
-local function parsePrimitive(valStr: string): any
-	valStr = trim(valStr)
-	if valStr == "" then return nil end
-	if valStr == "true" then return true end
-	if valStr == "false" then return false end
-	if valStr == "null" or valStr == "~" then return nil end
-	
-	-- Strings with quotes
-	if (valStr:sub(1, 1) == '"' and valStr:sub(-1, -1) == '"') or
-	   (valStr:sub(1, 1) == "'" and valStr:sub(-1, -1) == "'") then
-		return valStr:sub(2, -2)
-	end
-	
-	-- Numeric checking
-	local num = tonumber(valStr)
-	if num then return num end
-	
-	return valStr
+local function unquote(s: string): string
+    if s:sub(1, 1) == '"' then return json.decode(s) end
+    if s:sub(1, 1) == "'" then return (s:sub(2, -2):gsub("''", "'")) end
+    return s
 end
 
--- ==========================================
--- DECODER (YAML -> Luau Table)
--- ==========================================
-function yaml.decode(str: string): table
-	local root = {}
-	local stack = { { indent = -1, node = root, isArray = false } }
-	
-	-- Clear comments and clean up lines
-	local lines = {}
-	for line in str:gmatch("[^\r\n]+") do
-		local cleaned = line:gsub("%s*#.*$", "") -- strip inline comments
-		if trim(cleaned) ~= "" then
-			table.insert(lines, { raw = line, cleaned = cleaned, indent = countIndent(line) })
-		end
-	end
-
-	for _, lineData in ipairs(lines) do
-		local line = trim(lineData.cleaned)
-		local indent = lineData.indent
-
-		-- Pop stack until we find the parent context matching this indentation level
-		while #stack > 1 and indent <= stack[#stack].indent do
-			table.remove(stack)
-		end
-		
-		local parent = stack[#stack].node
-
-		-- Case 1: Sequence Item (Array entry starts with "- ")
-		if line:sub(1, 2) == "- " or line == "-" then
-			local remaining = trim(line:sub(3))
-			
-			-- If parent is not flagged as an array yet, transform its design context
-			if #stack > 1 and not stack[#stack].isArray then
-				stack[#stack].isArray = true
-			end
-			
-			if remaining:find(":") then
-				-- Inline dictionary inside an array item: "- key: value"
-				local k, v = remaining:match("^([^:]+):%s*(.*)$")
-				local subNode = {}
-				table.insert(parent, subNode)
-				subNode[trim(k)] = parsePrimitive(v)
-				table.insert(stack, { indent = indent + 2, node = subNode, isArray = false })
-			elseif remaining ~= "" then
-				table.insert(parent, parsePrimitive(remaining))
-			else
-				-- Nested object follows on next lines
-				local subNode = {}
-				table.insert(parent, subNode)
-				table.insert(stack, { indent = indent + 2, node = subNode, isArray = false })
-			end
-
-		-- Case 2: Key-Value Mapping Pair ("key: value")
-		elseif line:find(":") then
-			local k, v = line:match("^([^:]+):%s*(.*)$")
-			k = trim(k)
-			v = trim(v)
-			
-			if v ~= "" then
-				parent[k] = parsePrimitive(v)
-			else
-				-- Nesting a structured block underneath this key
-				local subNode = {}
-				parent[k] = subNode
-				table.insert(stack, { indent = indent, node = subNode, isArray = false })
-			end
-		end
-	end
-
-	return root
+local function scalar(s: string): any
+    if s == "true" then return true end
+    if s == "false" then return false end
+    if s == "null" or s == "~" then return json.null end
+    if s == "[]" then return {} end
+    if s == "{}" then return json.emptyObject() end
+    local n = tonumber(s)
+    if n and math.abs(n) == math.huge then error("yaml.decode: non-finite number", 0) end
+    return n or unquote(s)
 end
 
--- ==========================================
--- ENCODER (Luau Table -> YAML)
--- ==========================================
-local function isArray(tbl: table): boolean
-	local maxIdx = 0
-	local count = 0
-	for k, _ in pairs(tbl) do
-		if typeof(k) ~= "number" or k <= 0 or math.floor(k) ~= k then return false end
-		if k > maxIdx then maxIdx = k end
-		count += 1
-	end
-	return maxIdx == count
+function yaml.decode(text: string): Node
+    local root: Node = {}
+    local stack: {Frame} = { { indent = -1, node = root } }
+    local function push(indent: number, node: Node, array: boolean?)
+        if #stack > 64 then error("yaml.decode: nesting limit exceeded", 0) end
+        table.insert(stack, { indent = indent, node = node, array = array })
+    end
+    for raw in text:gmatch("[^\r\n]+") do
+        local indent = #(raw:match("^%s*") or "")
+        local line, colon = scan(trim(raw))
+        if line == "" or line == "---" or line == "..." then continue end
+        if (line == "[]" or line == "{}") and not next(root) and indent == 0 then
+            return scalar(line)
+        end
+        while #stack > 1 and indent <= stack[#stack].indent do table.remove(stack) end
+        local frame = stack[#stack]
+        local parent = frame.node
+        local sequence = line == "-" or line:sub(1, 2) == "- "
+        if frame.array ~= nil and frame.array ~= sequence then
+            error("yaml.decode: mixed sequence and mapping", 0)
+        end
+        frame.array = sequence
+        if sequence then
+            local rest = trim(line:sub(2))
+            if rest ~= "" and not colon then
+                table.insert(parent, scalar(rest))
+                continue
+            end
+            local child: Node = {}
+            table.insert(parent, child)
+            push(indent, child, if rest == "" then nil else false)
+            if rest == "" then continue end
+            parent = child
+            indent += #line - #rest
+            line, colon = scan(rest)
+        end
+        if not colon then error("yaml.decode: expected a mapping or sequence", 0) end
+        local key = unquote(trim(line:sub(1, colon - 1)))
+        if parent[key] ~= nil then error("yaml.decode: duplicate key " .. key, 0) end
+        local value = trim(line:sub(colon + 1))
+        if value == "" then
+            parent[key] = {}
+            push(indent, parent[key], nil)
+        else
+            parent[key] = scalar(value)
+        end
+    end
+    return root
 end
 
-function yaml.encode(tbl: table, indentLevel: number?): string
-	local level = indentLevel or 0
-	local indentStr = string.rep("  ", level)
-	local lines = {}
+local function keyName(key: string): string
+    return if key:match("^[%a_][%w_%-]*$") and key ~= "true" and key ~= "false" and key ~= "null"
+        then key else json.encode(key)
+end
 
-	if isArray(tbl) then
-		for _, v in ipairs(tbl) do
-			if typeof(v) == "table" then
-				table.insert(lines, indentStr .. "-")
-				table.insert(lines, yaml.encode(v, level + 1))
-			else
-				local valStr = typeof(v) == "string" and '"' .. v .. '"' or tostring(v)
-				table.insert(lines, indentStr .. "- " .. valStr)
-			end
-		end
-	else
-		for k, v in pairs(tbl) do
-			if typeof(v) == "table" then
-				table.insert(lines, indentStr .. tostring(k) .. ":")
-				table.insert(lines, yaml.encode(v, level + 1))
-			else
-				local valStr = typeof(v) == "string" and '"' .. v .. '"' or tostring(v)
-				table.insert(lines, indentStr .. tostring(k) .. ": " .. valStr)
-			end
-		end
-	end
-
-	return table.concat(lines, "\n")
+function yaml.encode(value: Node, indentLevel: number?): string
+    local lines: {string} = {}
+    local active: {[Node]: boolean} = {}
+    local function block(data: Node, level: number)
+        if level > 64 then error("yaml.encode: nesting limit exceeded", 0) end
+        if active[data] then error("yaml.encode: circular reference", 0) end
+        active[data] = true
+        local indent = string.rep("  ", level)
+        local array = json.isArray(data)
+        if not array and not json.object(data) then error("yaml.encode: invalid mapping keys", 0) end
+        if not next(data) then table.insert(lines, indent .. json.encode(data)) end
+        local keys: {any} = {}
+        for key in pairs(data) do table.insert(keys, key) end
+        table.sort(keys)
+        for _, key in ipairs(keys) do
+            local item = data[key]
+            local label = indent .. (if array then "-" else keyName(key) .. ":")
+            if type(item) == "table" and item ~= json.null and next(item) then
+                table.insert(lines, label)
+                block(item, level + 1)
+            else
+                table.insert(lines, label .. " " .. json.encode(item))
+            end
+        end
+        active[data] = nil
+    end
+    block(value, indentLevel or 0)
+    return table.concat(lines, "\n")
 end
 
 return yaml

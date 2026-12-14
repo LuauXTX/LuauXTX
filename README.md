@@ -13,6 +13,8 @@ primitives to those modules only; user scripts receive the public `Promise`,
 - [`lib/async/promise.luau`](lib/async/promise.luau) implements promise state and chaining.
 - [`lib/async/task.luau`](lib/async/task.luau) wraps coroutine scheduling and timers.
 - [`lib/system/fs.luau`](lib/system/fs.luau) turns filesystem completions into promises.
+- [Path manipulation](docs/paths.md) covers working directories, drives, UNC shares and portable components.
+- [Serialization](docs/serde.md) covers strict JSON, readable output, explicit nulls and the TOML/YAML subsets.
 - [`lib/net/http/client.luau`](lib/net/http/client.luau) provides HTTP client requests.
 - [`lib/net/http/server.luau`](lib/net/http/server.luau) provides a small HTTP server.
 
@@ -28,19 +30,10 @@ Directory modules can use `init.luau`, such as `lib/json/init.luau` for
 `require("@luauxtx/json")`. The build rejects duplicate module names.
 
 ```luau
--- lib/system/path.luau
-local path = {}
-
-function path.join(left, right)
-    return left .. "/" .. right
-end
-
-return path
-```
-
-```luau
 local path = require("@luauxtx/system/path")
-print(path.join("src", "main.luau"))
+local json = require("@xtx/serde/json")
+local file = path.absolute(path.join("", "src", "main.luau"))
+print(json.pretty({ file = file, relative = path.relative(".", file) }))
 ```
 
 ## Run

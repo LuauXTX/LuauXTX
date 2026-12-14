@@ -207,6 +207,17 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     process.set("spawn", lua.create_function(|_, (command, args, options): (String, Option<Vec<String>>, Option<Table>)| { let mut child_command = std::process::Command::new(command); child_command.args(args.unwrap_or_default()); configure_process_command(&mut child_command, options)?; let child = child_command.spawn().map_err(LuaError::external)?; Ok(child.id() as i64) })?)?;
     process.set("exec", lua.create_function(|lua, (command, args, options): (String, Option<Vec<String>>, Option<Table>)| { let mut child_command = std::process::Command::new(command); child_command.args(args.unwrap_or_default()); configure_process_command(&mut child_command, options)?; let output = child_command.output().map_err(LuaError::external)?; let result = lua.create_table()?; result.set("code", output.status.code().unwrap_or(-1))?; result.set("stdout", String::from_utf8_lossy(&output.stdout).into_owned())?; result.set("stderr", String::from_utf8_lossy(&output.stderr).into_owned())?; Ok(result) })?)?;
     native.set("process", process.clone())?;
+    // Resolve the drive's current directory without canonicalizing the target.
+    // Windows maintains a separate working directory for each drive.
+    #[cfg(windows)]
+    native.set(
+        "drive_cwd",
+        lua.create_function(|_, drive: String| {
+            std::path::absolute(format!("{drive}."))
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(LuaError::external)
+        })?,
+    )?;
     globals.set("process", process)?;
 
     let loader = ModuleLoader {
