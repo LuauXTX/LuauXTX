@@ -40,5 +40,14 @@ uuid = { version = "1.20.0", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+junction = "1"
+
 [patch.crates-io]
 mlua = { path = "vendor/mlua" }

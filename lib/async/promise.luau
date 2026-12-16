@@ -1,3 +1,4 @@
+local native = ...
 local task = require("@luauxtx/async/task")
 
 local Promise = {}
@@ -14,6 +15,10 @@ function Promise:_settle(state, ...)
 
     self._state = state
     self._values = table.pack(...)
+    if self._wake then
+        self._wake()
+        self._wait, self._wake = nil, nil
+    end
     for _, handler in ipairs(self._handlers) do
         task.defer(handler)
     end
@@ -54,7 +59,7 @@ function Promise:andThen(on_fulfilled, on_rejected)
 
     local function handle()
         local values = self._values
-        local callback = self._state == "fulfilled" and on_fulfilled or on_rejected
+        local callback = if self._state == "fulfilled" then on_fulfilled else on_rejected
         if type(callback) ~= "function" then
             next_promise:_settle(self._state, table.unpack(values, 1, values.n))
             return
@@ -91,7 +96,14 @@ end
 
 function Promise:await()
     while self._state == "pending" do
-        task.wait(0.001)
+        if native.promise_signal then
+            if not self._wait then
+                self._wait, self._wake = native.promise_signal()
+            end
+            self._wait()
+        else
+            task.wait(0.001)
+        end
     end
     if self._state == "rejected" then
         error(self._values[1], 2)

@@ -11,6 +11,7 @@ pub mod native;
 mod ffi;
 
 mod jit;
+mod utf16;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod resolution;
@@ -42,6 +43,7 @@ fn builtin_name(specifier: &str) -> Option<&str> {
 
 /// Execute Luau with embedded standard-library modules and caller-supplied host bindings.
 pub fn run_with_host(lua: &mlua::Lua, source: &str, native: mlua::Table) -> Result<String, String> {
+    native.set("utf16", utf16::module(lua).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let cache = lua.create_table().map_err(|error| error.to_string())?;
     let require = lua.create_function(move |lua, name: String| {
         let name = builtin_name(&name).unwrap_or(&name);

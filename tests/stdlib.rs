@@ -28,6 +28,16 @@ fn lexical_paths_and_working_directory() {
 }
 
 #[test]
+fn utf16_buffers() {
+    run("utf16.luau");
+    assert_eq!(
+        luauxtx::run("local u=require('@xtx/serde/utf16'); return u.decode(u.encode('🌳'))")
+            .unwrap(),
+        "🌳"
+    );
+}
+
+#[test]
 fn serialization() {
     run("serde.luau");
 }

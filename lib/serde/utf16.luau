@@ -1,0 +1,3 @@
+--!strict
+local native = ...
+return native.utf16

@@ -14,7 +14,7 @@ primitives to those modules only; user scripts receive the public `Promise`,
 - [`lib/async/task.luau`](lib/async/task.luau) wraps coroutine scheduling and timers.
 - [`lib/system/fs.luau`](lib/system/fs.luau) turns filesystem completions into promises.
 - [Path manipulation](docs/paths.md) covers working directories, drives, UNC shares and portable components.
-- [Serialization](docs/serde.md) covers strict JSON, readable output, explicit nulls and the TOML/YAML subsets.
+- [Serialization](docs/serde.md) covers UTF-16 buffers, strict JSON, explicit nulls and the TOML/YAML subsets.
 - [`lib/net/http/client.luau`](lib/net/http/client.luau) provides HTTP client requests.
 - [`lib/net/http/server.luau`](lib/net/http/server.luau) provides a small HTTP server.
 
@@ -86,18 +86,12 @@ print(fs.read("message.txt"):await())
 local config = require("./config") -- .luau, .lua, or directory/init.luau
 ```
 
-`fs.read(path)` and `fs.write(path, contents)` return `Promise` objects and use
-Tokio's asynchronous filesystem APIs. `fs.readSync` and `fs.writeSync` are
-available when blocking behavior is intentional.
-
-`fs.mkdir(path, recursive?)`, `fs.copy(source, destination, recursive?)`,
-`fs.remove(path, recursive?)`, `fs.rename(source, destination)`,
-`fs.symlink(target, path)`, `fs.readDir(path)`, and `fs.stat(path)` return
-Promises. `stat` resolves to `{ isFile, isDirectory, size }`; `readDir` resolves
-to entry names. Directory copy/removal requires `recursive = true`.
-On Windows, `fs.rename` retries temporary sharing/access errors for up to 1.6
-seconds, allowing package directory replacement to survive brief file locks.
-It does not change permissions or delete the destination to force a rename.
+The [filesystem API](docs/filesystem.md) runs I/O on Tokio's blocking pool.
+Use `fs.readDir(dir, {metadata = true, followSymlinks = false})` to scan a
+directory in one Promise. Use `fs.checkPath` to inspect components and
+`fs.realpath` to resolve links. Writes accept binary strings and buffers,
+including [UTF-16](docs/serde.md#utf-16). Both writes and renames accept
+`{overwrite = false}` for atomic exclusion of an existing destination.
 
 `process.cwd()`, `process.chdir(path)`, and `process.exit(code?)` control the
 current process. `process.spawn(command, args?, options?)` starts a program and

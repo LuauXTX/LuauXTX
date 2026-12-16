@@ -28,6 +28,8 @@ use uuid::Uuid;
 use crate::jit::Mode;
 use crate::resolution::{resolve_file, resolve_module};
 
+mod filesystem;
+
 mod standard_library {
     include!(concat!(env!("OUT_DIR"), "/standard_library.rs"));
 }
@@ -248,6 +250,25 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
 fn create_native_api(lua: &Lua) -> LuaResult<Table> {
     let native = lua.create_table()?;
     native.set("gfx", crate::gfx::module(lua)?)?;
+    native.set("utf16", crate::utf16::module(lua)?)?;
+    filesystem::install(lua, &native)?;
+    // Allocate a signal only for a pending Promise with at least one waiter.
+    // A watch channel also covers settlement before a waiter is first polled.
+    native.set("promise_signal", lua.create_function(|lua, ()| {
+        let (signal, receiver) = tokio::sync::watch::channel(false);
+        let wait = lua.create_async_function(move |_, ()| {
+            let mut receiver = receiver.clone();
+            async move {
+                receiver.wait_for(|ready| *ready).await.map_err(LuaError::external)?;
+                Ok(())
+            }
+        })?;
+        let wake = lua.create_function(move |_, ()| {
+            signal.send_replace(true);
+            Ok(())
+        })?;
+        Ok((wait, wake))
+    })?)?;
     native.set(
         "sleep",
         lua.create_async_function(|_, seconds: Option<f64>| async move {
@@ -287,63 +308,6 @@ fn create_native_api(lua: &Lua) -> LuaResult<Table> {
             },
         )?,
     )?;
-    native.set(
-        "fs_read",
-        lua.create_function(|_, (path, resolve, reject): (String, Function, Function)| {
-            tokio::task::spawn_local(async move {
-                match tokio::fs::read_to_string(&path).await {
-                    Ok(contents) => settle(resolve.call::<()>(contents)),
-                    Err(error) => {
-                        settle(reject.call::<()>(format!("fs.read({path:?}) failed: {error}")))
-                    }
-                }
-            });
-            Ok(())
-        })?,
-    )?;
-    native.set(
-        "fs_write",
-        lua.create_function(
-            |_, (path, contents, resolve, reject): (String, String, Function, Function)| {
-                tokio::task::spawn_local(async move {
-                    match tokio::fs::write(&path, contents).await {
-                        Ok(()) => settle(resolve.call::<()>(())),
-                        Err(error) => {
-                            settle(reject.call::<()>(format!("fs.write({path:?}) failed: {error}")))
-                        }
-                    }
-                });
-                Ok(())
-            },
-        )?,
-    )?;
-    native.set(
-        "fs_read_sync",
-        lua.create_function(|_, path: String| {
-            fs::read_to_string(&path).map_err(|error| {
-                LuaError::RuntimeError(format!("fs.readSync({path:?}) failed: {error}"))
-            })
-        })?,
-    )?;
-    native.set(
-        "fs_write_sync",
-        lua.create_function(|_, (path, contents): (String, String)| {
-            fs::write(&path, contents).map_err(|error| {
-                LuaError::RuntimeError(format!("fs.writeSync({path:?}) failed: {error}"))
-            })
-        })?,
-    )?;
-    native.set(
-        "fs_exists",
-        lua.create_function(|_, path: String| Ok(Path::new(&path).exists()))?,
-    )?;
-    native.set("fs_mkdir", lua.create_function(|_, (path, recursive, resolve, reject): (String, bool, Function, Function)| { tokio::task::spawn_local(async move { let result = if recursive { tokio::fs::create_dir_all(path).await } else { tokio::fs::create_dir(path).await }; match result { Ok(()) => settle(resolve.call::<()>(())), Err(e) => settle(reject.call::<()>(format!("fs.mkdir failed: {e}"))) } }); Ok(()) })?)?;
-    native.set("fs_rename", lua.create_function(|_, (from, to, resolve, reject): (String, String, Function, Function)| { tokio::task::spawn_local(async move { match rename_path(Path::new(&from), Path::new(&to)).await { Ok(()) => settle(resolve.call::<()>(())), Err(e) => settle(reject.call::<()>(format!("fs.rename failed: {e}"))) } }); Ok(()) })?)?;
-    native.set("fs_symlink", lua.create_function(|_, (target, path, resolve, reject): (String, String, Function, Function)| { tokio::task::spawn_local(async move { let result = tokio::task::spawn_blocking(move || create_symlink(Path::new(&target), Path::new(&path))).await; match result { Ok(Ok(())) => settle(resolve.call::<()>(())), Ok(Err(e)) => settle(reject.call::<()>(format!("fs.symlink failed: {e}"))), Err(e) => settle(reject.call::<()>(e.to_string())) } }); Ok(()) })?)?;
-    native.set("fs_remove", lua.create_function(|_, (path, recursive, resolve, reject): (String, bool, Function, Function)| { tokio::task::spawn_local(async move { let result = match tokio::fs::metadata(&path).await { Ok(metadata) if metadata.is_dir() && recursive => tokio::fs::remove_dir_all(path).await, Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir(path).await, Ok(_) => tokio::fs::remove_file(path).await, Err(error) => Err(error) }; match result { Ok(()) => settle(resolve.call::<()>(())), Err(e) => settle(reject.call::<()>(format!("fs.remove failed: {e}"))) } }); Ok(()) })?)?;
-    native.set("fs_copy", lua.create_function(|_, (from, to, recursive, resolve, reject): (String, String, bool, Function, Function)| { tokio::task::spawn_local(async move { let result = tokio::task::spawn_blocking(move || copy_path(Path::new(&from), Path::new(&to), recursive)).await; match result { Ok(Ok(())) => settle(resolve.call::<()>(())), Ok(Err(e)) => settle(reject.call::<()>(format!("fs.copy failed: {e}"))), Err(e) => settle(reject.call::<()>(e.to_string())) } }); Ok(()) })?)?;
-    native.set("fs_read_dir", lua.create_function(|_, (path, resolve, reject): (String, Function, Function)| { tokio::task::spawn_local(async move { match tokio::fs::read_dir(path).await { Ok(mut dir) => { let mut names = Vec::new(); while let Ok(Some(entry)) = dir.next_entry().await { names.push(entry.file_name().to_string_lossy().into_owned()); } settle(resolve.call::<()>(names)); }, Err(e) => settle(reject.call::<()>(format!("fs.readDir failed: {e}"))) } }); Ok(()) })?)?;
-    native.set("fs_stat", lua.create_function(|_, (path, resolve, reject): (String, Function, Function)| { tokio::task::spawn_local(async move { match tokio::fs::metadata(path).await { Ok(m) => settle(resolve.call::<()>((m.is_file(), m.is_dir(), m.len() as i64))), Err(e) => settle(reject.call::<()>(format!("fs.stat failed: {e}"))) } }); Ok(()) })?)?;
     native.set(
         "http_get",
         lua.create_function(|_, (url, resolve, reject): (String, Function, Function)| {
@@ -907,21 +871,6 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn copy_path(source: &Path, destination: &Path, recursive: bool) -> std::io::Result<()> {
-    if source.is_file() { if let Some(parent) = destination.parent() { fs::create_dir_all(parent)?; } fs::copy(source, destination)?; return Ok(()); }
-    if !recursive { return Err(std::io::Error::other("source is a directory; pass recursive=true")); }
-    fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? { let entry = entry?; copy_path(&entry.path(), &destination.join(entry.file_name()), true)?; }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn create_symlink(target: &Path, path: &Path) -> std::io::Result<()> {
-    if target.is_dir() { std::os::windows::fs::symlink_dir(target, path) } else { std::os::windows::fs::symlink_file(target, path) }
-}
-#[cfg(unix)]
-fn create_symlink(target: &Path, path: &Path) -> std::io::Result<()> { std::os::unix::fs::symlink(target, path) }
-
 fn configure_process_command(command: &mut std::process::Command, options: Option<Table>) -> LuaResult<()> {
     let Some(options) = options else { return Ok(()); };
     if let Some(cwd) = options.get::<Option<String>>("cwd")? { command.current_dir(cwd); }
@@ -1100,22 +1049,6 @@ fn absolute_path(path: PathBuf) -> AppResult<PathBuf> {
     }
 }
 
-async fn rename_path(from: &Path, to: &Path) -> std::io::Result<()> {
-    // Windows can briefly deny renaming a freshly written package tree while
-    // another process has a handle without FILE_SHARE_DELETE. Never change
-    // permissions or remove the destination; retry the same rename for <=1.6s.
-    #[cfg(windows)]
-    for delay in [25, 50, 100, 200, 400, 800] {
-        match tokio::fs::rename(from, to).await {
-            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-            result => return result,
-        }
-    }
-    tokio::fs::rename(from, to).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,8 +1058,8 @@ mod tests {
     };
 
     #[cfg(windows)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn directory_rename_retries_a_transient_windows_sharing_lock() {
+    #[test]
+    fn directory_rename_retries_a_transient_windows_sharing_lock() {
         use std::os::windows::fs::OpenOptionsExt;
         let root = env::temp_dir().join(format!("luauxtx-rename-{}", Uuid::new_v4()));
         let from = root.join("stage");
@@ -1143,13 +1076,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
             drop(lock);
         });
-        let result = rename_path(&from, &to).await;
+        let result = filesystem::rename_path(&from, &to, true);
         release.join().unwrap();
         result.unwrap();
         assert_eq!(fs::read_to_string(to.join("module.luau")).unwrap(), "return 42");
         assert!(!from.exists());
         // Ordinary resolution/filesystem errors are still reported normally.
-        assert_eq!(rename_path(&from, &to).await.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(filesystem::rename_path(&from, &to, true).unwrap_err().kind(), std::io::ErrorKind::NotFound);
         fs::remove_dir_all(root).unwrap();
     }
 

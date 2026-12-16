@@ -1,5 +1,32 @@
 # Serialization
 
+## UTF-16
+
+```luau
+local utf16 = require("@xtx/serde/utf16")
+local options = {endian = "little", nullTerminated = true}
+local bytes = utf16.encode("Hello 🌍", options)
+assert(utf16.decode(bytes, options) == "Hello 🌍")
+```
+
+The native codec is also available as `@luauxtx/serde/utf16`. Encoding
+accepts valid UTF-8 text and returns a Luau buffer. Decoding accepts a
+buffer and returns a UTF-8 string. Neither operation needs FFI permission.
+
+| Option | Default | Layout and validation |
+| --- | --- | --- |
+| `endian` | `"little"` | Each 16-bit unit uses the specified byte order. `"big"` is also supported. Supplementary characters use high then low surrogates. |
+| `bom` | `false` | With `true`, encode prefixes FF FE (little) or FE FF (big). Decode requires and consumes that marker, infers byte order, and rejects a conflicting explicit endian. With `false` a leading U+FEFF is data. |
+| `nullTerminated` | `false` | With `true`, append or require and remove exactly one final 00 00 unit. Embedded and additional trailing U+0000 characters are preserved. |
+
+Odd byte counts, unpaired surrogates and invalid UTF-8 raise errors. For
+example, little-endian `"A😀"` encodes to `41 00 3D D8 00 DE`. For a
+null-terminated native string, reject embedded nulls if the receiving API
+stops at the first one. In an [FFI-enabled script](ffi.md), allocate
+`ffi.alloc(buffer.len(bytes))`, copy with `memory:write(0, buffer.tostring(bytes))`
+and keep the allocation alive for as long as the native code uses it.
+Free it with `memory:free()` once the native code is finished.
+
 ## JSON
 
 ```luau
