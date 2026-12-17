@@ -10,6 +10,10 @@ Passing the flag as a script argument has no effect on permissions. The browser
 and the Rust `luauxtx::run` host do not provide FFI. Disabling this module does
 not isolate scripts from the CLI's other system and process APIs.
 
+For [packaged applications](packaging.md#permissions-and-native-dependencies),
+use `--luauxtx-allow-ffi` as the first application argument. Ship the native DLL,
+shared object or dynamic library beside the executable.
+
 ## Try the example
 
 From the repository root, build the [test library](../tests/ffi/library.rs)

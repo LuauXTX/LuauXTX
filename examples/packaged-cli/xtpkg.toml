@@ -1,0 +1,13 @@
+[package]
+name = "greet"
+version = "1.0.0"
+description = "Read a bundled greeting with xtcli"
+entry = "src/main.luau"
+
+[dependencies]
+xtcli = "0.1.0"
+
+[build]
+profile = "release"
+compress = true
+include = ["assets/**", "packages/xtcli/LICENSE"]

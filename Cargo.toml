@@ -1,5 +1,6 @@
 [package]
 name = "luauxtx"
+default-run = "luauxtx"
 version = "0.1.0"
 edition = "2024"
 description = "A small Luau runtime hosted by Rust"
@@ -10,7 +11,7 @@ members = ["web"]
 resolver = "2"
 
 [lib]
-crate-type = ["rlib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 mlua = { version = "0.12.1", features = ["async", "luau", "vendored"] }
@@ -23,6 +24,11 @@ cc = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-util = "0.3.31"
+flate2 = "1"
+globset = "0.4"
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 libffi = "5.3"
 libloading = "0.8.9"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
@@ -44,7 +50,7 @@ xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
 rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 junction = "1"

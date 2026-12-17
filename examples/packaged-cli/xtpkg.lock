@@ -1,0 +1,13 @@
+lock_version = 2
+roots = "{\"xtcli\":\"0.1.0\"}"
+
+[packages."xtcli"]
+name = "xtcli"
+version = "0.1.0"
+source = "git+https://github.com/LuauXTX/xtcli"
+revision = "96947c0c4960f9c869d41648b92c764bbd7f4aaf"
+integrity = "79d4c5ad14f11cb1a245e8f42666bf427a228469f0e976d9790f9cfeca48bff3"
+entry = "src/main.luau"
+registry = "https://raw.githubusercontent.com/LuauXTX/xtpkg-registry/main"
+requirements = "{}"
+dependencies = "{}"

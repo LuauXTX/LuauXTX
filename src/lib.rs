@@ -8,6 +8,9 @@
 pub mod native;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod package;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod ffi;
 
 mod jit;

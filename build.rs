@@ -5,6 +5,7 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rustc-env=XTX_TARGET={}", env::var("TARGET").unwrap());
     println!("cargo:rustc-check-cfg=cfg(xtx_codegen)");
     if matches!(
         env::var("CARGO_CFG_TARGET_ARCH").as_deref(),

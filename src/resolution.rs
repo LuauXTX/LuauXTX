@@ -8,7 +8,7 @@ use std::{
 use serde_json::Value;
 
 type ResolveResult = Result<PathBuf, String>;
-const IMPORT_MAP_LIMIT: u64 = 2 * 1024 * 1024;
+pub(crate) const IMPORT_MAP_LIMIT: u64 = 2 * 1024 * 1024;
 
 pub(crate) fn resolve_module(base: &Path, specifier: &str) -> ResolveResult {
     let requested = Path::new(specifier);
@@ -33,14 +33,7 @@ pub(crate) fn resolve_module(base: &Path, specifier: &str) -> ResolveResult {
 }
 
 pub(crate) fn resolve_file(candidate: &Path) -> Result<Option<PathBuf>, String> {
-    let options = [
-        candidate.to_path_buf(),
-        candidate.with_extension("luau"),
-        candidate.with_extension("lua"),
-        candidate.join("init.luau"),
-        candidate.join("init.lua"),
-    ];
-    for option in options {
+    for option in candidates(candidate) {
         if option.is_file() {
             return canonical_file(&option).map(Some);
         }
@@ -48,12 +41,22 @@ pub(crate) fn resolve_file(candidate: &Path) -> Result<Option<PathBuf>, String> 
     Ok(None)
 }
 
+pub(crate) fn candidates(candidate: &Path) -> [PathBuf; 5] {
+    [
+        candidate.to_path_buf(),
+        candidate.with_extension("luau"),
+        candidate.with_extension("lua"),
+        candidate.join("init.luau"),
+        candidate.join("init.lua"),
+    ]
+}
+
 fn canonical_file(path: &Path) -> ResolveResult {
     fs::canonicalize(path)
         .map_err(|error| format!("cannot canonicalize module {}: {error}", path.display()))
 }
 
-fn package_name(name: &str) -> bool {
+pub(crate) fn package_name(name: &str) -> bool {
     let parts: Vec<_> = name.split('/').collect();
     name.len() <= 120
         && (1..=2).contains(&parts.len())
@@ -74,7 +77,7 @@ fn package_name(name: &str) -> bool {
 
 // Treat map paths identically on Unix and Windows: no traversal, drive/UNC paths,
 // alternate data streams, or platform-specific separators. XTPKG emits '/' paths.
-fn safe_path(value: &str) -> bool {
+pub(crate) fn safe_path(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024
         && value.split('/').all(|part| {

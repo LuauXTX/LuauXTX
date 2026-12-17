@@ -50,6 +50,22 @@ generator for files marked `--!native` and functions marked `@native` by
 default. Use `--native-all` to try compiling every eligible function or
 `--no-native` for the interpreter. See the [JIT guide and benchmarks](docs/jit.md).
 
+## Package a native application
+
+Run these commands in a project with its xtpkg dependencies installed.
+
+```powershell
+luauxtx build src/main.luau -o rixcal.exe
+.\rixcal.exe sources list
+.\rixcal.exe backup TestProject -d TestBackup
+```
+
+Standalone builds contain the runtime, project bytecode and installed packages.
+Use `--include "assets/**"` for resources, or `--shared` to distribute several
+applications with one adjacent runtime library. See the
+[packaging guide](docs/packaging.md) for manifest settings, targets, permissions,
+the binary format and a [working xtcli project](examples/packaged-cli).
+
 ## Browser build
 
 Install `wasm-bindgen-cli`, then build the browser crate from the repository

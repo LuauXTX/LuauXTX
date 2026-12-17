@@ -68,4 +68,14 @@ fn native_library() {
             .arg(&library)
             .arg(env::consts::ARCH));
     }
+    let app = dir.0.join(format!("packaged{}", env::consts::EXE_SUFFIX));
+    fs::copy(root.join("tests/ffi/native.luau"), dir.0.join("main.luau")).unwrap();
+    run(cli()
+        .current_dir(&dir.0)
+        .args(["build", "main.luau", "-o"])
+        .arg(&app));
+    run(Command::new(app)
+        .arg("--luauxtx-allow-ffi")
+        .arg(&library)
+        .arg(env::consts::ARCH));
 }

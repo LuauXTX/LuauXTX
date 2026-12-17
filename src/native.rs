@@ -26,6 +26,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::jit::Mode;
+use crate::package::Bundle;
 use crate::resolution::{resolve_file, resolve_module};
 
 mod filesystem;
@@ -38,6 +39,7 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage: luauxtx [run] [options] <script.luau> [-- <script arguments...>]
        luauxtx run <script.luau> [--native | --native-all | --no-native] [-- <args...>]
+       luauxtx build [entrypoint] [-o executable] [--standalone | --shared] [--help]
 
   --native      Respect --!native and @native directives (default)
   --native-all  Attempt native compilation of all eligible functions
@@ -49,6 +51,7 @@ and may crash the runtime.";
 
 #[derive(Clone)]
 struct ModuleLoader {
+    bundle: Option<Arc<Bundle>>,
     native: Table,
     file_cache: Table,
     file_loaded: Table,
@@ -96,6 +99,9 @@ pub fn cli_main() {
 }
 
 fn run() -> AppResult<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("build")) {
+        return crate::package::build().map_err(Into::into);
+    }
     let mut script = None;
     let mut script_arguments = Vec::new();
     let mut allow_ffi = false;
@@ -150,31 +156,44 @@ fn run() -> AppResult<()> {
         eprintln!("luauxtx: native compilation unavailable, using the interpreter");
     }
 
+    execute_app(&script, &script_arguments, allow_ffi, mode.unwrap_or(Mode::Directives), None)
+}
+
+pub(crate) fn execute_app(script: &Path, script_arguments: &[String], allow_ffi: bool, mode: Mode, bundle: Option<Arc<Bundle>>) -> AppResult<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let local = LocalSet::new();
-    let lua = mode.unwrap_or(Mode::Directives).new_vm()?;
-    install_host_apis(&lua, &script, &script_arguments, allow_ffi)?;
+    let lua = mode.new_vm()?;
+    if let Some(bundle) = bundle { lua.set_app_data(bundle); }
+    install_host_apis(&lua, script, script_arguments, allow_ffi)?;
     crate::gfx::execute(&lua, &runtime, async {
-        let result = local.run_until(execute_entry(&lua, &script, &script_arguments)).await;
+        let result = local.run_until(execute_entry(&lua, script, script_arguments)).await;
         local.await;
         result
     }).map_err(Into::into)
 }
 
 async fn execute_entry(lua: &Lua, path: &Path, arguments: &[String]) -> LuaResult<()> {
-    let source = fs::read_to_string(path).map_err(|error| {
-        LuaError::RuntimeError(format!("cannot read script {}: {error}", path.display()))
-    })?;
     let arguments = MultiValue::from_vec(
         arguments
             .iter()
             .map(|argument| lua.create_string(argument).map(Value::String))
             .collect::<LuaResult<Vec<_>>>()?,
     );
-    lua.load(&source)
-        .set_name(path.to_string_lossy().as_ref())
+    let bundle = lua.app_data_ref::<Arc<Bundle>>().map(|b| b.clone());
+    load_script(lua, path, bundle.as_deref())?
         .call_async(arguments)
         .await
+}
+
+fn load_script<'a>(lua: &Lua, path: &Path, bundle: Option<&'a Bundle>) -> LuaResult<mlua::chunk::Chunk<'a>> {
+    if let Some(bundle) = bundle {
+        return Ok(lua.load(bundle.module(path)?).set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(format!("@{}", path.display())));
+    }
+    let source = fs::read_to_string(path).map_err(|e| {
+        LuaError::RuntimeError(format!("cannot read script {}: {e}", path.display()))
+    })?;
+    Ok(lua.load(source).set_name(path.to_string_lossy().as_ref()))
 }
 
 fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allow_ffi: bool) -> LuaResult<()> {
@@ -184,9 +203,20 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
         native.set("ffi", crate::ffi::module(lua)?)?;
     }
     let process = lua.create_table()?;
-    let executable = env::args().next().unwrap_or_else(|| "luauxtx".to_owned());
+    let bundle = lua.app_data_ref::<Arc<Bundle>>().map(|b| b.clone());
+    if let Some(bundle) = &bundle { bundle.expose(lua, &process)?; }
+    let exe = env::current_exe().map_err(LuaError::external)?;
+    process.set("executable", exe.to_string_lossy().as_ref())?;
+    process.set("executableDir", exe.parent().unwrap_or(Path::new(".")).to_string_lossy().as_ref())?;
+    process.set("readLine", lua.create_function(|_, ()| {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).map_err(LuaError::external)? == 0 { return Ok(None); }
+        if line.ends_with('\n') { line.pop(); if line.ends_with('\r') { line.pop(); } }
+        Ok(Some(line))
+    })?)?;
+    let executable = env::args_os().next().unwrap_or_else(|| "luauxtx".into());
     let argv = lua.create_table()?;
-    argv.set(1, executable)?;
+    argv.set(1, executable.to_string_lossy().as_ref())?;
     argv.set(2, script.to_string_lossy().as_ref())?;
     for (index, argument) in script_arguments.iter().enumerate() {
         argv.set(index + 3, argument.as_str())?;
@@ -223,6 +253,7 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     globals.set("process", process)?;
 
     let loader = ModuleLoader {
+        bundle,
         native,
         file_cache: lua.create_table()?,
         file_loaded: lua.create_table()?,
@@ -915,7 +946,14 @@ fn create_require(lua: &Lua, base_directory: PathBuf, loader: ModuleLoader) -> L
             }
             return execute_standard_module(lua, name, &base_directory, loader.clone());
         }
-        if standard_library_source(&specifier).is_some() {
+        let legacy = standard_library_source(&specifier).is_some();
+        if let Some(bundle) = &loader.bundle {
+            if let Some(path) = bundle.resolve(&base_directory, &specifier, legacy).map_err(LuaError::runtime)? {
+                return execute_module(lua, &path, loader.clone());
+            }
+            return execute_standard_module(lua, &specifier, &base_directory, loader.clone());
+        }
+        if legacy {
             // Compatibility aliases yield to a file relative to the importer.
             // Explicit native prefixes always bypass local files and packages.
             if let Some(path) = resolve_file(&base_directory.join(&specifier)).map_err(LuaError::RuntimeError)? {
@@ -988,7 +1026,7 @@ fn standard_library_source(name: &str) -> Option<&'static str> {
 }
 
 fn execute_module(lua: &Lua, path: &Path, loader: ModuleLoader) -> LuaResult<Value> {
-    let path = fs::canonicalize(path).map_err(LuaError::external)?;
+    let path = if loader.bundle.is_some() { path.to_path_buf() } else { fs::canonicalize(path).map_err(LuaError::external)? };
     let cache_key = path.to_string_lossy();
     let cached: Value = loader.file_cache.raw_get(cache_key.as_ref())?;
     if loader.file_loaded.raw_get::<bool>(cache_key.as_ref()).unwrap_or(false) {
@@ -1005,16 +1043,12 @@ fn execute_module(lua: &Lua, path: &Path, loader: ModuleLoader) -> LuaResult<Val
         )));
     }
 
-    let source = fs::read_to_string(&path).map_err(|error| {
-        LuaError::RuntimeError(format!("cannot read module {}: {error}", path.display()))
-    })?;
+    let chunk = load_script(lua, &path, loader.bundle.as_deref())?;
     loader.file_loading.raw_set(cache_key.as_ref(), true)?;
 
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
 
-    let result = lua
-        .load(&source)
-        .set_name(path.to_string_lossy().as_ref())
+    let result = chunk
         .set_environment(module_environment(lua, directory, loader.clone())?)
         .eval::<Value>();
     loader
@@ -1125,9 +1159,15 @@ mod tests {
                 .unwrap();
             assert_eq!(cold, plain, "{mode:?} cold chunk");
             let check = lua.load(mixed).call::<Table>(()).unwrap();
+            let bytes = mlua::chunk::Compiler::new().set_optimization_level(2)
+                .set_debug_level(0).compile(mixed).unwrap();
+            let compiled = lua.load(&bytes).set_mode(mlua::chunk::ChunkMode::Binary)
+                .call::<Table>(()).unwrap();
             for (i, expected) in [(1, marked), (2, plain)] {
                 let f = check.get::<Function>(i).unwrap();
                 assert_eq!(f.call::<bool>(()).unwrap(), expected, "{mode:?} function {i}");
+                let f = compiled.get::<Function>(i).unwrap();
+                assert_eq!(f.call::<bool>(()).unwrap(), expected, "{mode:?} bytecode function {i}");
             }
             let actual: (bool, bool, bool, bool) = lua.load(r#"
                 local funcs = require("./mixed")
