@@ -26,11 +26,17 @@ jobs:
           sudo apt-get install -y xvfb mesa-vulkan-drivers fonts-dejavu-core libxkbcommon-x11-0
       - name: Test native module loading and runtime APIs
         run: cargo test --locked -p luauxtx
+      - name: Exercise the hosted runner's clipboard
+        if: runner.os == 'Windows'
+        env:
+          LUAUXTX_TEST_CLIPBOARD: '1'
+        run: cargo test --locked -p luauxtx --test graphics native_clipboard_roundtrip -- --ignored
       - name: Exercise GPU pixels and real windows on a software adapter
         if: runner.os == 'Linux'
         env:
           WGPU_BACKEND: vulkan
           LUAUXTX_REQUIRE_GPU: '1'
+          LUAUXTX_TEST_CLIPBOARD: '1'
         run: |
           cargo test --locked -p luauxtx --lib gpu_pixels -- --nocapture
           xvfb-run -a cargo test --locked -p luauxtx --test graphics -- --ignored --test-threads=1

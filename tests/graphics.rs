@@ -51,6 +51,17 @@ fn desktop_startup_errors_are_catchable() {
     run("headless.luau");
 }
 #[test]
+#[ignore = "writes the OS clipboard, run only on a disposable desktop"]
+fn native_clipboard_roundtrip() {
+    if std::env::var("LUAUXTX_TEST_CLIPBOARD").as_deref() == Ok("1") {
+        run("clipboard.luau");
+    } else {
+        eprintln!(
+            "Skipping clipboard write. Set LUAUXTX_TEST_CLIPBOARD=1 on a disposable desktop."
+        );
+    }
+}
+#[test]
 #[ignore = "requires an interactive desktop or Xvfb and a GPU/software adapter"]
 fn native_windows_resize_frames_and_cleanup() {
     run("live.luau");

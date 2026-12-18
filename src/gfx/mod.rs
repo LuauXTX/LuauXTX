@@ -1,4 +1,5 @@
 //! Low-level desktop graphics. Winit owns the main thread; no widgets or layout.
+mod clipboard;
 mod geometry;
 mod render;
 mod resources;
@@ -562,6 +563,7 @@ pub(crate) fn module(lua: &Lua) -> Result<Table> {
     });
     lua.set_app_data(state.clone());
     let t = lua.create_table()?;
+    clipboard::install(lua, &t)?;
     let s = state.clone();
     t.set("run",lua.create_async_function(move|_,startup:Function|{let s=s.clone();async move{
         if s.used.replace(true){return Err(error("gfx.run may be called only once per process; nested runs are not supported"));}

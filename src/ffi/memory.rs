@@ -1,3 +1,5 @@
+// Raw addresses are never marshalled through a Luau number. The owner and any
+// enclosing view handles travel with derived pointers, including native aliases.
 use std::{
     ffi::{CStr, CString, c_void},
     ptr,
@@ -6,12 +8,15 @@ use std::{
 
 use libloading::Library;
 use mlua::{
-    AnyUserData, Error, Lua, LuaString, Result, UserData, UserDataMethods, UserDataRefMut, Value,
+    AnyUserData, Error, Lua, Result, Table, UserData, UserDataMethods, UserDataRef, UserDataRefMut,
+    Value,
 };
 
 use super::scalar::integer;
 
-pub struct Memory {
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct Memory {
     // Round up for alignment, but only expose the requested byte range.
     words: Option<Vec<u128>>,
     size: usize,
@@ -22,9 +27,9 @@ fn index(value: &Value) -> Result<usize> {
 }
 
 impl Memory {
-    pub fn alloc(_: &Lua, size: Value) -> Result<Self> {
+    fn alloc(_: &Lua, size: Value) -> Result<Self> {
         let size = index(&size)?;
-        if !(1..=64 * 1024 * 1024).contains(&size) {
+        if !(1..=MAX_BYTES).contains(&size) {
             return Err(Error::runtime(
                 "FFI allocation must be between 1 byte and 64 MiB",
             ));
@@ -38,33 +43,12 @@ impl Memory {
             size,
         })
     }
-
-    fn range(&mut self, offset: usize, len: usize) -> Result<&mut [u8]> {
-        let words = self
-            .words
-            .as_mut()
-            .ok_or_else(|| Error::runtime("FFI memory already freed"))?;
-        if offset > self.size || len > self.size - offset {
-            return Err(Error::runtime("FFI memory access out of bounds"));
-        }
-        // All bytes are initialized, u128 has no padding, and we have exclusive access.
-        Ok(unsafe {
-            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>().add(offset), len)
-        })
-    }
 }
 
 impl UserData for Memory {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method_mut("read", |lua, mem, (offset, len): (Value, Value)| {
-            lua.create_string(mem.range(index(&offset)?, index(&len)?)?)
-        });
-        methods.add_method_mut("write", |_, mem, (offset, bytes): (Value, LuaString)| {
-            let bytes = bytes.as_bytes();
-            mem.range(index(&offset)?, bytes.len())?
-                .copy_from_slice(&bytes);
-            Ok(())
-        });
+        methods.add_function("read", read);
+        methods.add_function("write", write);
         methods.add_method_mut("free", |_, mem, ()| {
             mem.words
                 .take()
@@ -74,18 +58,97 @@ impl UserData for Memory {
     }
 }
 
+struct View(Option<Pointer>);
+
+impl UserData for View {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_function("read", read);
+        methods.add_function("write", write);
+        methods.add_method_mut("release", |_, view, ()| {
+            view.0.take().ok_or_else(released)?;
+            Ok(())
+        });
+    }
+}
+
+fn released() -> Error {
+    Error::runtime("FFI view already released")
+}
+fn overflow() -> Error {
+    Error::runtime("FFI pointer arithmetic overflow")
+}
+fn bounds() -> Error {
+    Error::runtime("FFI memory access out of bounds")
+}
+
+#[derive(Clone)]
 enum Owner {
     Memory(AnyUserData),
     Text(Rc<CString>),
-    Library(Rc<Library>),
+    Library { _keep_alive: Rc<Library> },
 }
 
+#[derive(Clone)]
 struct Pointer {
     address: *mut c_void,
     owner: Owner,
+    // Inclusive address range for pointer arithmetic. End is one-past.
+    region: Option<(usize, usize)>,
+    // Each view holds its parent, so nested views share one lifetime chain.
+    view: Option<AnyUserData>,
 }
 
 impl UserData for Pointer {}
+
+impl Pointer {
+    fn new(address: *mut c_void, owner: Owner, size: Option<usize>) -> Result<Self> {
+        let mut p = Self {
+            address,
+            owner,
+            region: None,
+            view: None,
+        };
+        if let Some(size) = size {
+            p.limit(size)?;
+        }
+        Ok(p)
+    }
+    fn limit(&mut self, size: usize) -> Result<()> {
+        let start = self.address.addr();
+        let end = start.checked_add(size).ok_or_else(overflow)?;
+        self.check(start, end)?;
+        self.region = Some((start, end));
+        Ok(())
+    }
+    fn check(&self, start: usize, end: usize) -> Result<()> {
+        if start == 0 {
+            return Err(Error::runtime("null FFI pointer"));
+        }
+        if self
+            .region
+            .is_some_and(|(base, limit)| start < base || end > limit)
+        {
+            return Err(bounds());
+        }
+        Ok(())
+    }
+    fn range(&self, offset: usize, len: usize, write: bool) -> Result<*mut u8> {
+        let start = self
+            .address
+            .addr()
+            .checked_add(offset)
+            .ok_or_else(overflow)?;
+        let end = start.checked_add(len).ok_or_else(overflow)?;
+        self.check(start, end)?;
+        if len > isize::MAX as usize {
+            return Err(overflow());
+        }
+        if write && matches!(self.owner, Owner::Text(_)) {
+            return Err(Error::runtime("read-only FFI string memory"));
+        }
+        Ok(self.address.with_addr(start).cast())
+    }
+}
 
 struct Pin {
     handle: AnyUserData,
@@ -93,48 +156,77 @@ struct Pin {
     start: *mut c_void,
 }
 
-// A live mutable userdata borrow also blocks a reentrant free from a callback.
+// Hold userdata borrows through calls (including callbacks). Deduplicate
+// mutable pins so memmove and calls with two aliases can share an allocation.
 #[derive(Default)]
 pub struct Pins {
     memory: Vec<Pin>,
-    strings: Vec<Rc<CString>>,
-    opaque: Vec<(*mut c_void, Rc<Library>)>,
+    views: Vec<UserDataRef<View>>,
+    inputs: Vec<Pointer>,
 }
 
 impl Pins {
-    fn pin(&mut self, handle: &AnyUserData) -> Result<*mut c_void> {
+    fn pin(&mut self, handle: &AnyUserData) -> Result<(*mut c_void, usize)> {
         if let Some(pin) = self.memory.iter().find(|p| p.handle == *handle) {
-            return Ok(pin.start);
+            return Ok((pin.start, pin.borrow.size));
         }
         let mut borrow = handle.borrow_mut::<Memory>()?;
+        let start = borrow
+            .words
+            .as_mut()
+            .ok_or_else(|| Error::runtime("FFI memory already freed"))?
+            .as_mut_ptr()
+            .cast();
         let size = borrow.size;
-        let start = borrow.range(0, size)?.as_mut_ptr().cast();
         self.memory.push(Pin {
             handle: handle.clone(),
             borrow,
             start,
         });
-        Ok(start)
+        Ok((start, size))
+    }
+
+    fn resolve(&mut self, value: &Value) -> Result<Pointer> {
+        let mut p = match value {
+            Value::Nil => return Err(Error::runtime("null FFI pointer")),
+            Value::UserData(handle) if handle.is::<Memory>() => {
+                let (start, size) = self.pin(handle)?;
+                return Pointer::new(start, Owner::Memory(handle.clone()), Some(size));
+            }
+            Value::UserData(handle) if handle.is::<Pointer>() => {
+                handle.borrow::<Pointer>()?.clone()
+            }
+            Value::UserData(handle) if handle.is::<View>() => {
+                let mut p = handle.borrow::<View>()?.0.clone().ok_or_else(released)?;
+                p.view = Some(handle.clone());
+                p
+            }
+            _ => {
+                return Err(Error::runtime(
+                    "expected FFI memory, borrowed view or opaque pointer",
+                ));
+            }
+        };
+        let mut parent = p.view.clone();
+        while let Some(view) = parent {
+            let guard = view.borrow::<View>()?;
+            parent = guard.0.as_ref().ok_or_else(released)?.view.clone();
+            self.views.push(guard);
+        }
+        if let Owner::Memory(memory) = &p.owner {
+            p.address = self.pin(memory)?.0.with_addr(p.address.addr());
+        }
+        Ok(p)
     }
 
     pub fn pointer(&mut self, value: &Value) -> Result<*mut c_void> {
-        match value {
-            Value::Nil => Ok(ptr::null_mut()),
-            Value::UserData(handle) if handle.is::<Memory>() => self.pin(handle),
-            Value::UserData(handle) if handle.is::<Pointer>() => {
-                let pointer = handle.borrow::<Pointer>()?;
-                match &pointer.owner {
-                    Owner::Memory(memory) => {
-                        // Derive the pointer from the current exclusive borrow.
-                        return Ok(self.pin(memory)?.with_addr(pointer.address.addr()));
-                    }
-                    Owner::Text(string) => self.strings.push(string.clone()),
-                    Owner::Library(lib) => self.opaque.push((pointer.address, lib.clone())),
-                }
-                Ok(pointer.address)
-            }
-            _ => Err(Error::runtime("expected FFI memory, opaque pointer or nil")),
+        if value.is_nil() {
+            return Ok(ptr::null_mut());
         }
+        let p = self.resolve(value)?;
+        let address = p.address;
+        self.inputs.push(p);
+        Ok(address)
     }
 
     pub fn string(&mut self, value: &Value) -> Result<*mut c_void> {
@@ -146,29 +238,47 @@ impl Pins {
                 .map_err(|_| Error::runtime("embedded NUL in FFI string"))?,
         );
         let address = string.as_ptr().cast_mut().cast();
-        self.strings.push(string);
+        let size = string.as_bytes_with_nul().len();
+        self.inputs
+            .push(Pointer::new(address, Owner::Text(string), Some(size))?);
         Ok(address)
     }
 
-    fn input(&self, address: *mut c_void) -> Option<(Owner, usize)> {
+    // Prefer the tightest known bounds if multiple arguments alias one region.
+    fn input(&self, address: *mut c_void) -> Result<Option<&Pointer>> {
+        let addr = address.addr();
+        let known = self
+            .inputs
+            .iter()
+            .filter(|p| p.region.is_some_and(|(a, b)| a <= addr && addr <= b))
+            .min_by_key(|p| p.region.map(|(a, b)| b - a));
+        if known.is_some() {
+            return Ok(known);
+        }
+        // A view must not turn another address in a pinned allocation into
+        // an unchecked, writable library pointer.
         for pin in &self.memory {
-            let offset = address.addr().wrapping_sub(pin.start.addr());
-            if let Some(left) = pin.borrow.size.checked_sub(offset) {
-                return Some((Owner::Memory(pin.handle.clone()), left));
+            if addr.wrapping_sub(pin.start.addr()) <= pin.borrow.size {
+                return Err(bounds());
             }
         }
-        for text in &self.strings {
-            let offset = address.addr().wrapping_sub(text.as_ptr().addr());
-            if let Some(left) = text.as_bytes_with_nul().len().checked_sub(offset) {
-                return Some((Owner::Text(text.clone()), left));
+        for p in &self.inputs {
+            if let Owner::Text(s) = &p.owner
+                && addr.wrapping_sub(s.as_ptr().addr()) <= s.as_bytes_with_nul().len()
+            {
+                return Err(bounds());
             }
         }
-        None
+        Ok(self.inputs.iter().find(|p| p.address == address))
     }
 
     /// Outside known inputs the caller must guarantee a live, terminated C string.
     pub unsafe fn returned_string(&self, lua: &Lua, address: *mut c_void) -> Result<Value> {
-        let text = if let Some((_, left)) = self.input(address) {
+        let text = if let Some((_, end)) = self.input(address)?.and_then(|p| p.region) {
+            let left = end - address.addr();
+            if left > isize::MAX as usize {
+                return Err(overflow());
+            }
             let bytes = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), left) };
             CStr::from_bytes_until_nul(bytes)
                 .map_err(|_| Error::runtime("unterminated FFI string in input buffer"))?
@@ -178,20 +288,94 @@ impl Pins {
         Ok(Value::String(lua.create_string(text.to_bytes())?))
     }
 
-    // Preserve the owner when a function returns a pointer into an input buffer.
     pub fn returned(&self, lua: &Lua, address: *mut c_void, lib: &Rc<Library>) -> Result<Value> {
-        let owner = if let Some((owner, _)) = self.input(address) {
-            owner
+        let pointer = if let Some(input) = self.input(address)? {
+            Pointer {
+                address,
+                ..input.clone()
+            }
         } else {
-            let library = self
-                .opaque
-                .iter()
-                .find(|(p, _)| *p == address)
-                .map_or(lib, |(_, lib)| lib);
-            Owner::Library(library.clone())
+            Pointer::new(
+                address,
+                Owner::Library {
+                    _keep_alive: lib.clone(),
+                },
+                None,
+            )?
         };
-        Ok(Value::UserData(
-            lua.create_userdata(Pointer { address, owner })?,
-        ))
+        Ok(Value::UserData(lua.create_userdata(pointer)?))
     }
+}
+
+fn read(lua: &Lua, (value, offset, length): (Value, Value, Value)) -> Result<mlua::LuaString> {
+    let mut pins = Pins::default();
+    let p = pins.resolve(&value)?;
+    let len = index(&length)?;
+    let src = p.range(index(&offset)?, len, false)?;
+    if len > MAX_BYTES {
+        return Err(Error::runtime("FFI read exceeds 64 MiB; read in chunks"));
+    }
+    // For external pointers the caller guarantees readable initialized bytes.
+    lua.create_string(unsafe { std::slice::from_raw_parts(src, len) })
+}
+
+fn write(_: &Lua, (value, offset, data): (Value, Value, Value)) -> Result<()> {
+    let mut pins = Pins::default();
+    let p = pins.resolve(&value)?;
+    let offset = index(&offset)?;
+    let put = |bytes: &[u8]| -> Result<()> {
+        let dst = p.range(offset, bytes.len(), true)?;
+        // The caller guarantees external destinations are live and writable.
+        unsafe { ptr::copy(bytes.as_ptr(), dst, bytes.len()) };
+        Ok(())
+    };
+    match data {
+        Value::String(s) => put(&s.as_bytes()),
+        Value::Buffer(b) => put(&b.to_vec()),
+        _ => Err(Error::runtime("expected an FFI byte string or buffer")),
+    }
+}
+
+pub fn install(lua: &Lua, module: &Table) -> Result<()> {
+    module.set("alloc", lua.create_function(Memory::alloc)?)?;
+    module.set("read", lua.create_function(read)?)?;
+    module.set("write", lua.create_function(write)?)?;
+    module.set(
+        "copy",
+        lua.create_function(|_, (dest, source, len): (Value, Value, Value)| {
+            let mut pins = Pins::default();
+            let size = index(&len)?;
+            let dst = pins.resolve(&dest)?.range(0, size, true)?;
+            let src = pins.resolve(&source)?.range(0, size, false)?;
+            // Like memmove, overlapping ranges are permitted.
+            unsafe { ptr::copy(src, dst, size) };
+            Ok(())
+        })?,
+    )?;
+    module.set(
+        "offset",
+        lua.create_function(|_, (value, bytes): (Value, Value)| {
+            let mut pins = Pins::default();
+            let mut p = pins.resolve(&value)?;
+            let step = isize::try_from(integer(&bytes)?).map_err(|_| overflow())?;
+            let addr = p
+                .address
+                .addr()
+                .checked_add_signed(step)
+                .ok_or_else(overflow)?;
+            p.check(addr, addr)?;
+            p.address = p.address.with_addr(addr);
+            Ok(p)
+        })?,
+    )?;
+    module.set(
+        "borrow",
+        lua.create_function(|_, (value, size): (Value, Value)| {
+            let mut pins = Pins::default();
+            let mut p = pins.resolve(&value)?;
+            p.limit(index(&size)?)?;
+            Ok(View(Some(p)))
+        })?,
+    )?;
+    Ok(())
 }

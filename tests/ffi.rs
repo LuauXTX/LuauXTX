@@ -1,4 +1,5 @@
 //! Run the real CLI against a freshly built native library on each host.
+mod common;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -68,14 +69,34 @@ fn native_library() {
             .arg(&library)
             .arg(env::consts::ARCH));
     }
-    let app = dir.0.join(format!("packaged{}", env::consts::EXE_SUFFIX));
-    fs::copy(root.join("tests/ffi/native.luau"), dir.0.join("main.luau")).unwrap();
-    run(cli()
-        .current_dir(&dir.0)
-        .args(["build", "main.luau", "-o"])
-        .arg(&app));
-    run(Command::new(app)
-        .arg("--luauxtx-allow-ffi")
-        .arg(&library)
-        .arg(env::consts::ARCH));
+    #[cfg(windows)]
+    run(cli().args(["--allow-ffi", "examples/ffi-windows.luau"]));
+    let (host, _) = common::stage_runtime(&dir.0);
+    let project = dir.0.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::copy(
+        root.join("tests/ffi/native.luau"),
+        project.join("main.luau"),
+    )
+    .unwrap();
+    for mode in ["--standalone", "--shared"] {
+        let app = dir
+            .0
+            .join("dist")
+            .join(format!("test{mode}{}", env::consts::EXE_SUFFIX));
+        run(Command::new(&host)
+            .current_dir(&project)
+            .args(["build", "main.luau", mode, "-o"])
+            .arg(&app));
+        let denied = Command::new(&app).arg(&library).output().unwrap();
+        assert!(
+            !denied.status.success()
+                && String::from_utf8_lossy(&denied.stderr).contains("--luauxtx-allow-ffi"),
+            "{denied:?}"
+        );
+        run(Command::new(&app)
+            .arg("--luauxtx-allow-ffi")
+            .arg(&library)
+            .arg(env::consts::ARCH));
+    }
 }

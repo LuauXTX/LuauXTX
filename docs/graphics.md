@@ -9,6 +9,27 @@ The module source is `lib/gfx.luau`; `@luauxtx/` selects embedded native modules
 and is not a literal source directory. The legacy `require("gfx")` alias is a
 fallback and yields to an importing file's relative `gfx.luau`/`gfx.lua` module.
 
+## Clipboard text
+
+Use these synchronous native desktop functions without FFI or an open window.
+The clipboard is opened lazily. On Linux the runtime keeps the connection
+alive for the VM lifetime to serve paste requests. Availability depends on
+the display server, compositor and clipboard manager.
+
+```luau
+local gfx = require("@xtx/gfx")
+-- Call in response to a copy or paste action.
+gfx.setClipboardText("Hello 🌍")
+local ok, text = pcall(gfx.getClipboardText)
+if ok and text then print(text) end
+```
+
+`getClipboardText()` yields a UTF-8 string or `nil` for missing text.
+`setClipboardText(text)` replaces the OS clipboard and rejects invalid UTF-8
+and embedded NULs. A busy or unavailable clipboard can raise an error.
+Handle failures before cutting text. Clipboard data is shared with other
+applications and may be sensitive.
+
 ## Execution model
 
 ```luau

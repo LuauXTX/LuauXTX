@@ -2,6 +2,78 @@
 use std::ffi::c_char;
 
 #[unsafe(no_mangle)]
+pub extern "C" fn wide_handle() -> *mut u8 {
+    // Deliberately opaque. Never dereference this sentinel.
+    std::ptr::without_provenance_mut(usize::MAX - 3)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn valid_handle(p: *mut u8) -> bool {
+    p == wide_handle()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn allocate_bytes() -> *mut u8 {
+    Box::into_raw(Box::new([0u8; 16])).cast()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn release_bytes(p: *mut u8) {
+    unsafe { drop(Box::from_raw(p.cast::<[u8; 16]>())) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn native_width() -> usize {
+    size_of::<usize>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unsigned_word(v: usize) -> usize {
+    v
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn signed_word(v: isize) -> isize {
+    v
+}
+
+#[repr(C)]
+pub struct Words {
+    unsigned: usize,
+    signed: isize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn words(v: Words) -> Words {
+    v
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn transform_word(v: usize, cb: extern "C" fn(usize) -> isize) -> isize {
+    cb(v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fail_with_error() -> *mut u8 {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetLastError(code: u32);
+        }
+        SetLastError(0xdeadbeef);
+    }
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        close(-1); // EBADF
+    }
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn add(a: i32, b: i32) -> i32 {
     a + b
 }

@@ -94,11 +94,13 @@ impl Signature {
         let mut kinds = Vec::new();
         let mut types = Vec::new();
         for i in 1..=args.raw_len() {
-            let (kind, ty) = Kind::parse(args.raw_get(i)?, abi, callback, false)?;
+            let (kind, ty) = Kind::parse(args.raw_get(i)?, abi, callback, false)
+                .map_err(|e| Error::runtime(format!("argument {i}: {e}")))?;
             kinds.push(kind);
             types.push(ty);
         }
-        let (result, ty) = Kind::parse(table.raw_get("returns")?, abi, callback, true)?;
+        let (result, ty) = Kind::parse(table.raw_get("returns")?, abi, callback, true)
+            .map_err(|e| Error::runtime(format!("return type: {e}")))?;
         let cif = Cif::try_new_with_abi(types, ty, abi)
             .map_err(|e| Error::runtime(format!("invalid FFI signature: {e:?}")))?;
         Ok(Self {
@@ -115,7 +117,7 @@ impl Kind {
             match &*name.to_str()? {
                 "void" if result => return Ok((Self::Void, Type::void())),
                 "string" if !callback => return Ok((Self::String, Type::pointer())),
-                "pointer" if !callback => return Ok((Self::Pointer, Type::pointer())),
+                "pointer" | "ptr" if !callback => return Ok((Self::Pointer, Type::pointer())),
                 _ => {
                     let (scalar, ty) = Scalar::parse(&value)?;
                     return Ok((Self::Scalar(scalar), ty));
@@ -146,7 +148,8 @@ impl Kind {
         let mut scalars = Vec::new();
         let mut types = Vec::new();
         for i in 1..=fields.raw_len() {
-            let (scalar, ty) = Scalar::parse(&fields.raw_get(i)?)?;
+            let (scalar, ty) = Scalar::parse(&fields.raw_get(i)?)
+                .map_err(|e| Error::runtime(format!("struct field {i}: {e}")))?;
             scalars.push(scalar);
             types.push(ty);
         }

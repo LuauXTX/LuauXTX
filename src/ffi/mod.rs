@@ -15,10 +15,24 @@ use mlua::{
 };
 
 use callback::Callback;
-use memory::{Memory, Pins};
+use memory::Pins;
 use signature::{Kind, Signature};
 
 type Export = unsafe extern "C" fn();
+
+thread_local! {
+    static LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn capture_error() {
+    // Read the OS slot before even looking up our own thread-local storage.
+    #[cfg(windows)]
+    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    #[cfg(not(windows))]
+    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+    LAST_ERROR.set(code);
+}
 
 struct Handle {
     library: Rc<Library>,
@@ -27,7 +41,11 @@ struct Handle {
 
 pub fn module(lua: &Lua) -> Result<Table> {
     let module = lua.create_table()?;
-    module.set("alloc", lua.create_function(Memory::alloc)?)?;
+    memory::install(lua, &module)?;
+    module.set(
+        "lastError",
+        lua.create_function(|_, ()| Ok(LAST_ERROR.get()))?,
+    )?;
     module.set(
         "load",
         lua.create_function(|lua, (path, specs): (String, Option<Table>)| {
@@ -93,8 +111,11 @@ impl Handle {
             .lift_option()
             .ok_or_else(|| Error::runtime(format!("null FFI symbol {name:?}")))?;
         let function = *function;
+        let symbol = name.to_owned();
         lua.create_function(move |lua, values: MultiValue| {
-            signature.call(lua, function, &library, values)
+            signature
+                .call(lua, function, &library, values)
+                .map_err(|e| Error::runtime(format!("FFI call {symbol:?}: {e}")))
         })
     }
 }
@@ -131,30 +152,39 @@ impl Signature {
         let mut callbacks = Vec::new();
         let mut slots = vec![Slot([MaybeUninit::new(0); SLOT_SIZE]); values.len()];
         let mut args = Vec::with_capacity(values.len());
-        for ((kind, value), slot) in self.args.iter().zip(&values).zip(&mut slots) {
+        for (i, ((kind, value), slot)) in self.args.iter().zip(&values).zip(&mut slots).enumerate()
+        {
             let dst = slot.data();
             // Each slot is aligned and sized for any validated argument.
-            match kind {
-                Kind::Scalar(s) => unsafe { s.write(dst, value, false)? },
-                Kind::Struct(fields) => {
-                    let table = signature::array(value, fields.len())?;
-                    if table.raw_len() != fields.len() {
-                        return Err(Error::runtime("wrong number of FFI struct fields"));
+            let mut marshal = || -> Result<()> {
+                match kind {
+                    Kind::Scalar(s) => unsafe { s.write(dst, value, false)? },
+                    Kind::Struct(fields) => {
+                        let table = signature::array(value, fields.len())?;
+                        if table.raw_len() != fields.len() {
+                            return Err(Error::runtime("wrong number of FFI struct fields"));
+                        }
+                        for (index, (offset, scalar)) in fields.iter().enumerate() {
+                            let field = table.raw_get(index + 1)?;
+                            unsafe { scalar.write(dst.add(*offset), &field, false)? };
+                        }
                     }
-                    for (index, (offset, scalar)) in fields.iter().enumerate() {
-                        let field = table.raw_get(index + 1)?;
-                        unsafe { scalar.write(dst.add(*offset), &field, false)? };
+                    Kind::String => unsafe { dst.cast::<*mut c_void>().write(pins.string(value)?) },
+                    Kind::Pointer => unsafe {
+                        dst.cast::<*mut c_void>().write(pins.pointer(value)?)
+                    },
+                    Kind::Callback(signature) => {
+                        let callback = Callback::new(lua, signature, value)?;
+                        unsafe { dst.cast::<*mut c_void>().write(callback.code) };
+                        callbacks.push(callback);
                     }
+                    Kind::Void => unreachable!(),
                 }
-                Kind::String => unsafe { dst.cast::<*mut c_void>().write(pins.string(value)?) },
-                Kind::Pointer => unsafe { dst.cast::<*mut c_void>().write(pins.pointer(value)?) },
-                Kind::Callback(signature) => {
-                    let callback = Callback::new(lua, signature, value)?;
-                    unsafe { dst.cast::<*mut c_void>().write(callback.code) };
-                    callbacks.push(callback);
-                }
-                Kind::Void => unreachable!(),
-            }
+                Ok(())
+            };
+            marshal().map_err(|e| {
+                Error::runtime(format!("argument {} ({}): {e}", i + 1, value.type_name()))
+            })?;
             args.push(dst.cast());
         }
 
@@ -170,6 +200,7 @@ impl Signature {
                 args.as_mut_ptr(),
             )
         };
+        capture_error();
         for callback in &callbacks {
             callback.check()?;
         }
@@ -198,4 +229,30 @@ impl Signature {
         };
         Ok(MultiValue::from_vec(vec![value]))
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn native_error_snapshots_are_thread_local() {
+    fn record(code: u32) -> Lua {
+        let lua = Lua::new();
+        lua.globals().set("ffi", module(&lua).unwrap()).unwrap();
+        lua.load(
+            r#"
+            local api = ffi.load("kernel32.dll", {SetLastError = "system(u32) -> void"})
+            api.SetLastError(...)
+        "#,
+        )
+        .call::<()>(code)
+        .unwrap();
+        lua
+    }
+    fn snapshot(lua: &Lua) -> u32 {
+        lua.load("return ffi.lastError()").eval().unwrap()
+    }
+    let first = record(123);
+    std::thread::spawn(|| assert_eq!(snapshot(&record(456)), 456))
+        .join()
+        .unwrap();
+    assert_eq!(snapshot(&first), 123);
 }

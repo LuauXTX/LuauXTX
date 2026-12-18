@@ -1,9 +1,10 @@
+mod common;
 #[cfg(windows)]
 use luauxtx::package::launcher;
 use std::{
     env, fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output, Stdio},
 };
 use uuid::Uuid;
@@ -439,35 +440,9 @@ fn shared_runtime_compatibility() {
         "assert(process.bundle.shared); print(require('./mod') .. (...))",
     );
     p.write("mod.luau", "return 'shared '");
-    // Cargo test leaves cdylibs in the dependency output directory instead
-    // of staging them beside the tools as a normal cargo build does.
-    let cli = Path::new(env!("CARGO_BIN_EXE_luauxtx"));
-    let dir = cli.parent().unwrap();
-    let libname = format!(
-        "{}luauxtx{}",
-        env::consts::DLL_PREFIX,
-        env::consts::DLL_SUFFIX
-    );
-    let mut candidates = vec![dir.join("deps").join(&libname), dir.join(&libname)];
-    if let Ok(entries) = fs::read_dir(dir.join("build/luauxtx")) {
-        for entry in entries.flatten() {
-            candidates.push(entry.path().join("out").join(&libname));
-        }
-    }
-    let runtime = candidates
-        .iter()
-        .filter(|path| path.is_file())
-        .max_by_key(|path| fs::metadata(path).unwrap().modified().unwrap())
-        .expect("built runtime library");
-    for file in [
-        cli,
-        Path::new(env!("CARGO_BIN_EXE_luauxtx-shared")),
-        runtime,
-    ] {
-        fs::copy(file, p.root.join(file.file_name().unwrap())).unwrap();
-    }
+    let (cli, libname) = common::stage_runtime(&p.root);
     success(
-        Command::new(p.root.join(cli.file_name().unwrap()))
+        Command::new(&cli)
             .current_dir(&p.src)
             .env("PATH", "")
             .args([
@@ -510,7 +485,7 @@ fn shared_runtime_compatibility() {
         drop(user);
         let remote = p.work.join("registered.exe");
         success(
-            Command::new(p.root.join(cli.file_name().unwrap()))
+            Command::new(&cli)
                 .current_dir(&p.src)
                 .args([
                     "build",

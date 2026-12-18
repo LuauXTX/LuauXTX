@@ -141,6 +141,77 @@ fails("out of bounds", mem.read, mem, 2^31, 1)
 fails("offset", mem.read, mem, -1, 1)
 local text = bind("echo", { "string" }, "pointer")("xy")
 assert(first(nextByte(text)) == 121)
+assert(ffi.read(text, 0, 3) == "xy\0")
+fails("read-only", ffi.write, text, 0, "z")
+fails("out of bounds", ffi.read, text, 0, 4)
+
+do
+    local external = ffi.load(path, {
+        wide_handle = "() -> ptr",
+        valid_handle = {args = {"ptr"}, returns = "bool"},
+        allocate_bytes = "() -> pointer",
+        release_bytes = "(ptr) -> void",
+        native_width = "() -> usize",
+        signed_word = {args = {"isize"}, returns = "isize"},
+        unsigned_word = "(usize) -> usize",
+        words = "(struct{usize,isize})->struct{usize,isize}",
+        transform_word = "(usize, (usize)->isize) -> isize",
+        fail_with_error = "() -> ptr",
+    })
+    local wide = external.native_width() == 8
+    local high = if wide then "18446744073709551615" else 4294967295
+    local low = if wide then "-9223372036854775808" else -2147483648
+    assert(external.signed_word(low) == low and external.unsigned_word(high) == high)
+    local pair = external.words({high, low})
+    assert(pair[1] == high and pair[2] == low)
+    assert(external.transform_word(high, function(n) assert(n == high) return low end) == low)
+    fails("argument 1", external.unsigned_word, -1)
+    fails("out of range", external.unsigned_word, if wide then "18446744073709551616" else 4294967296)
+    fails("out of range", external.signed_word, if wide then "9223372036854775808" else 2147483648)
+    local handle = external.wide_handle()
+    local forward = lib:bind("echo", "(ptr) -> ptr")
+    assert(external.valid_handle(forward(handle)) and same(handle, ffi.offset(handle, 0)))
+    fails("overflow", ffi.offset, handle, 4)
+    fails("overflow", ffi.borrow, handle, 8)
+    fails("overflow", ffi.read, handle, 3, 1)
+    fails("null", ffi.read, nil, 0, 0)
+    fails("null", ffi.write, nil, 0, "")
+    fails("null", ffi.offset, nil, 0)
+    fails("null", ffi.borrow, nil, 1)
+    fails("null", ffi.copy, mem, nil, 1)
+    local ptr = external.allocate_bytes()
+    local borrowed = ffi.borrow(ptr, 16)
+    local payload = "A\0B\255"
+    borrowed:write(0, buffer.fromstring(payload))
+    assert(ffi.read(ptr, 0, 4) == payload)
+    ffi.write(ptr, 4, payload)
+    assert(borrowed:read(0, 8) == payload .. payload)
+    local interior = ffi.offset(borrowed, 2)
+    assert(same(ptr, ffi.offset(interior, -2)))
+    fails("out of bounds", ffi.offset, interior, -3)
+    fails("out of bounds", ffi.borrow, interior, 15)
+    fails("out of bounds", ffi.write, interior, 14, "X")
+    fails("out of bounds", ffi.read, nextByte(borrowed), 15, 1)
+    fails("out of bounds", ffi.copy, borrowed, mem, 5)
+    fails("out of bounds", ffi.copy, ffi.offset(borrowed, 14), mem, 3)
+    ffi.copy(ffi.offset(borrowed, 1), borrowed, 4)
+    assert(borrowed:read(0, 5) == "A" .. payload)
+    local subview = ffi.borrow(interior, 2)
+    local returned = forward(subview)
+    fails("out of bounds", ffi.read, returned, 0, 3)
+    borrowed:release()
+    fails("released", borrowed.release, borrowed)
+    fails("released", subview.read, subview, 0, 1)
+    fails("released", first, returned)
+    fails("released", ffi.copy, mem, interior, 1)
+    assert(first(ptr) == 65)
+    external.release_bytes(ptr)
+    assert(external.fail_with_error() == nil)
+    local code = if require("@xtx/system/os").platform() == "windows" then 0xdeadbeef else 9
+    assert(ffi.lastError() == code, tostring(ffi.lastError()))
+    collectgarbage("collect")
+    assert(ffi.lastError() == code)
+end
 
 local callback = { callback = { args = { "i32" }, returns = "i32" } }
 local convert = bind("convert", { { callback = { args = { "u16", "u32" }, returns = "f32" } } }, "f32")
@@ -160,10 +231,25 @@ fails("different thread", bind("other_thread", { callback }, "i32"), function()
 end)
 assert(not called)
 local visit = bind("visit", { "pointer", { callback = { args = {}, returns = "void" } } }, "u8")
+local view = ffi.borrow(alias, 2)
+local derived = ffi.offset(view, 1)
+assert(visit(view, function()
+    assert(not pcall(view.release, view))
+    assert(not pcall(ffi.read, derived, 0, 1))
+    assert(not pcall(ffi.write, mem, 0, "a"))
+end) == 69)
+fails("out of bounds", ffi.offset, mem, 5)
+fails("out of bounds", ffi.borrow, alias, 4)
+assert(ffi.read(ffi.offset(mem, 4), 0, 0) == "")
+fails("out of bounds", ffi.read, ffi.offset(mem, 4), 0, 1)
 assert(visit(alias, function()
     assert(not pcall(mem.free, mem))
 end) == 69)
 mem:free()
+fails("freed", ffi.offset, derived, 0)
+fails("freed", ffi.read, view, 0, 1)
+fails("freed", ffi.copy, alias, mem, 0)
+view:release()
 fails("freed", mem.read, mem, 0, 1)
 fails("freed", mem.write, mem, 0, "a")
 fails("freed", mem.free, mem)

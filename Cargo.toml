@@ -23,6 +23,7 @@ mlua = { version = "0.12.1", features = ["luau-jit"] }
 cc = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 futures-util = "0.3.31"
 flate2 = "1"
 globset = "0.4"

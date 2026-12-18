@@ -103,10 +103,11 @@ a fixed C ABI wrapper when needed.
 | --- | --- |
 | `i8`, `u8`, `i16`, `u16`, `i32`, `u32` | Integer in the declared signed or unsigned range |
 | `i64`, `u64` | Integer or exact decimal string. Use strings outside ±9,007,199,254,740,991. Results outside this range are strings. |
+| `isize`, `usize` | Signed and unsigned pointer-sized **integers**. They use the running process's width and the corresponding 32-bit or 64-bit conversion rules, including exact decimal strings on 64-bit hosts. Both work in signatures, callback arguments/results and struct fields. |
 | `f32`, `f64` | Number, rounded to the declared precision |
 | `bool` | Boolean for a one-byte C boolean. Use `i32` for a 32-bit Windows BOOL. |
 | `string` | Read-only NUL-terminated byte string. Embedded NULs in arguments are rejected. A returned string is copied immediately, and NULL becomes `nil`. |
-| `pointer` | Managed memory, an opaque returned pointer, or `nil` for NULL. Numeric addresses are rejected. |
+| `pointer`, `ptr` | A managed allocation, a borrowed view, an opaque pointer or `nil` for NULL. Addresses remain native pointers. Numeric addresses are rejected. |
 | `void` | Return only. Produces zero Luau results. |
 
 ### Structs by value
@@ -125,7 +126,8 @@ print(result[1], result[2], result[3]) -- 8, 6.5, -5
 ## Memory and pointers
 
 `ffi.alloc(byteCount)` allocates 1 byte to 64 MiB of zeroed memory. Reads
-and writes use zero-based byte offsets and binary Luau strings.
+and writes use zero-based byte offsets. Reads produce binary Luau strings.
+Writes accept strings or Luau buffers, including embedded NUL bytes.
 
 ```luau
 local store = lib:bind("store", { args = { "pointer", "u8" }, returns = "void" })
@@ -150,6 +152,53 @@ and release rules. Opaque pointers can be passed back to native functions.
 LuauXTX cannot detect when a library frees them or automatically call its
 destructor. Never write through a pointer to a read-only string.
 
+### Ownership and bounds
+
+| Value | Lifetime and permitted operations |
+| --- | --- |
+| `ffi.alloc(n)` | LuauXTX owns the bytes. Use `:read`, `:write` and `:free()`. Garbage collection also releases the allocation. |
+| Opaque native handle | Use the API that created it. A handle may identify a resource without pointing at readable memory. Pass it back using `ptr` and use the documented native release function. |
+| External memory pointer | The library or caller controls its lifetime. Only access bytes when the native contract guarantees a valid region and appropriate access. |
+| `ffi.borrow(p, size)` | A non-owning view of the next `size` bytes. Use `:read`, `:write` and `:release()`. Releasing invalidates the view and its derived pointers and subviews. It leaves the original allocation alone. |
+
+**Invalid external access can corrupt memory or crash the process, even in
+`pcall`.** A declared view checks the bounds you supply. LuauXTX cannot
+verify the actual external allocation, its permissions, or when the library
+frees or moves it. Release views before unlocking, reallocating or freeing
+the underlying resource. Native calls receive just the pointer and can ignore
+view bounds. Never let native code retain a pointer into temporary storage.
+
+The following operations all require the same FFI permission as `ffi.load`.
+They reject null addresses, arithmetic overflow, invalidated tracked memory
+and ranges outside known bounds. Sizes and offsets must be exact integers.
+
+* `ffi.read(p, offset, length)` copies bytes into a string. Read in chunks of
+  at most 64 MiB.
+* `ffi.write(p, offset, data)` writes a string or buffer without a terminator.
+* `ffi.copy(destination, source, length)` copies bytes, allowing overlap.
+* `ffi.offset(p, bytes)` returns a derived pointer. The signed displacement
+  may move backward inside the same region. The one-past-end address permits
+  zero-length access only.
+* `ffi.borrow(p, size)` can narrow existing bounds. Pointers derived from
+  FFI input strings remain read-only in these memory operations.
+
+```luau
+local bytes = ffi.alloc(8)
+local view = ffi.borrow(bytes, 4)
+view:write(0, buffer.fromstring("A\0BC"))
+ffi.copy(ffi.offset(bytes, 4), view, 4)
+assert(ffi.read(bytes, 4, 4) == "A\0BC")
+view:release()
+bytes:free()
+```
+
+On Windows, run `luauxtx --allow-ffi examples/ffi-windows.luau`.
+The [example](../examples/ffi-windows.luau) calls `GlobalSize` with a movable
+`GlobalAlloc` handle. It accesses bytes through the pointer from `GlobalLock`,
+then releases the view, unlocks the handle and calls `GlobalFree`.
+For ordinary clipboard text use [native graphics](graphics.md#clipboard-text)
+without enabling FFI.
+
 ## Callbacks
 
 Nest a function signature in the argument list and pass a Luau function directly.
@@ -172,6 +221,24 @@ result and raises a Luau error after the native function returns. A wrong-thread
 invocation never enters the VM.
 
 ## Handling errors
+
+`ffi.lastError()` returns the Windows last-error code or Unix `errno`
+captured on this OS thread immediately after the most recent bound call
+returned through libffi. The initial value is zero on a fresh thread.
+The snapshot is taken before callback checks and result conversion, including
+for `void` and NULL returns. Reading it does not clear it. Another bound
+call on that thread replaces it, even from another Luau coroutine.
+
+Check the function's documented failure result first. Successful functions
+may leave an older error code in place. Some libraries use a return code or
+their own error channel. LuauXTX does not reset the OS error slot before calls.
+
+```luau
+local ptr = kernel32.GlobalLock(handle)
+if ptr == nil then
+    error("GlobalLock failed with Windows error " .. ffi.lastError())
+end
+```
 
 Use `pcall` for loader errors, missing symbols, malformed signatures,
 argument errors, and callback failures.
