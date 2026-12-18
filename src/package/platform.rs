@@ -1,3 +1,4 @@
+pub(super) use super::pe::Windows;
 use super::{Result, launcher};
 use sha2::{Digest, Sha256};
 use std::{
@@ -145,7 +146,8 @@ pub(super) fn emit(
     output: &Path,
     target: &str,
     shared: bool,
-    icon: Option<&Path>,
+    installed: bool,
+    windows: &Windows,
     payload: &[u8],
 ) -> Result<()> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
@@ -170,7 +172,7 @@ pub(super) fn emit(
             source.display()
         ));
     }
-    if icon.is_some() && (!cfg!(windows) || suffix(target) != ".exe") {
+    if windows.icon.is_some() && (!cfg!(windows) || suffix(target) != ".exe") {
         return Err("--icon requires a Windows host and Windows target".into());
     }
     let parent = output.parent().ok_or("missing output directory")?;
@@ -195,10 +197,14 @@ pub(super) fn emit(
     let result = (|| -> Result<()> {
         let mut image = fs::read(&source).map_err(|e| e.to_string())?;
         let mut pos = slot(&image, target, shared)? + 64;
-        if let Some(icon) = icon {
+        if suffix(target) == ".exe" {
+            windows.apply(&mut image)?;
+        }
+        #[cfg(windows)]
+        if suffix(target) == ".exe" {
             file.write_all(&image).map_err(|e| e.to_string())?;
             drop(file);
-            set_icon(&temp, icon)?;
+            set_resources(&temp, windows)?;
             image = fs::read(&temp).map_err(|e| e.to_string())?;
             pos = slot(&image, target, shared)? + 64;
             file = fs::OpenOptions::new()
@@ -251,7 +257,9 @@ pub(super) fn emit(
             {
                 return Err("output conflicts with shared runtime".into());
             }
-            install_runtime(&base.join(lib), &parent.join(lib), target)?;
+            if !installed {
+                install_runtime(&base.join(lib), &parent.join(lib), target)?;
+            }
         }
         fs::rename(&temp, output).map_err(|e| format!("cannot publish {}: {e}", output.display()))
     })();
@@ -358,39 +366,48 @@ mod tests {
     }
 }
 
-#[cfg(not(windows))]
-fn set_icon(_: &Path, _: &Path) -> Result<()> {
-    Err("--icon requires a Windows host".into())
-}
-
 #[cfg(windows)]
-fn set_icon(file: &Path, path: &Path) -> Result<()> {
+fn set_resources(file: &Path, options: &Windows) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW,
     };
-    let data = fs::read(path).map_err(|e| format!("cannot read icon: {e}"))?;
-    if data.len() < 6 || data[..4] != [0, 0, 1, 0] {
-        return Err("expected Windows ICO file".into());
-    }
-    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    if count == 0 || count > 256 || data.len() < 6 + 16 * count {
-        return Err("invalid ICO directory".into());
-    }
-    let mut group = data[..6].to_vec();
+    let level = options.execution_level.as_deref().unwrap_or("asInvoker");
+    let manifest = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
+    <requestedExecutionLevel level="{level}" uiAccess="false"/>
+  </requestedPrivileges></security></trustInfo>
+</assembly>"#
+    );
+    let version = options.version()?;
     let mut images = Vec::new();
-    for (n, entry) in data[6..6 + 16 * count].chunks_exact(16).enumerate() {
-        let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
-        let offset = u32::from_le_bytes(entry[12..].try_into().unwrap()) as usize;
-        if size == 0 || offset < 6 + 16 * count {
-            return Err("invalid ICO image".into());
+    let mut group = Vec::new();
+    let data;
+    if let Some(path) = &options.icon {
+        data = fs::read(path).map_err(|e| format!("cannot read icon: {e}"))?;
+        if data.len() < 6 || data[..4] != [0, 0, 1, 0] {
+            return Err("expected Windows ICO file".into());
         }
-        images.push(
-            data.get(offset..offset.checked_add(size).ok_or("invalid ICO range")?)
-                .ok_or("truncated ICO image")?,
-        );
-        group.extend_from_slice(&entry[..12]);
-        group.extend_from_slice(&((n + 1) as u16).to_le_bytes());
+        let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+        if count == 0 || count > 256 || data.len() < 6 + 16 * count {
+            return Err("invalid ICO directory".into());
+        }
+        group.extend_from_slice(&data[..6]);
+        for (n, entry) in data[6..6 + 16 * count].chunks_exact(16).enumerate() {
+            let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(entry[12..].try_into().unwrap()) as usize;
+            if size == 0 || offset < 6 + 16 * count {
+                return Err("invalid ICO image".into());
+            }
+            images.push(
+                data.get(offset..offset.checked_add(size).ok_or("invalid ICO range")?)
+                    .ok_or("truncated ICO image")?,
+            );
+            group.extend_from_slice(&entry[..12]);
+            group.extend_from_slice(&((n + 1) as u16).to_le_bytes());
+        }
     }
     let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: NUL-terminated path, MAKEINTRESOURCE identifiers, bounded
@@ -414,10 +431,12 @@ fn set_icon(file: &Path, path: &Path) -> Result<()> {
             .iter()
             .enumerate()
             .all(|(i, img)| update(3, i + 1, img))
-            && update(14, 1, &group);
+            && (images.is_empty() || update(14, 1, &group))
+            && update(24, 1, manifest.as_bytes())
+            && (version.is_empty() || update(16, 1, &version));
         if EndUpdateResourceW(handle, (!ok) as i32) == 0 || !ok {
             return Err(format!(
-                "cannot set icon: {}",
+                "cannot set Windows resources: {}",
                 std::io::Error::last_os_error()
             ));
         }

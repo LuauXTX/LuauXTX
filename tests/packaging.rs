@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use luauxtx::package::launcher;
 use std::{
     env, fs,
     io::Write,
@@ -5,6 +7,13 @@ use std::{
     process::{Command, Output, Stdio},
 };
 use uuid::Uuid;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/package/discovery.rs"]
+mod discovery;
+#[cfg(windows)]
+#[path = "../src/winhost.rs"]
+mod winhost;
 
 struct Project {
     root: PathBuf,
@@ -27,7 +36,10 @@ fn fails(out: Output, message: &str) {
 
 impl Project {
     fn new() -> Self {
-        let root = env::temp_dir().join(format!("xtx app 雪 {}", Uuid::new_v4()));
+        let temp = env::temp_dir();
+        #[cfg(unix)]
+        let temp = temp.canonicalize().unwrap();
+        let root = temp.join(format!("xtx app 雪 {}", Uuid::new_v4()));
         let src = root.join("project");
         let work = root.join("elsewhere");
         let app = root
@@ -76,6 +88,117 @@ impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn binary_extraction_and_checksums() {
+    let p = Project::new();
+    p.write(
+        "main.luau",
+        r#"
+local hash=...
+local assets=require("@xtx/assets")
+assert(assets==require("@luauxtx/assets"))
+assert(assets.exists("runtime/lib.bin") and process.bundle.exists("runtime/lib.bin"))
+assert(not assets.exists("../lib.bin") and not assets.exists("main.luau"))
+assert(#assets.list()==1 and #assets.read("runtime/lib.bin")==2097152)
+local function fails(code,name,path,opts)
+    local ok,e=pcall(function() assets.extract(name,path,opts):await() end)
+    assert(not ok and type(e)=="table" and e.operation=="extract" and e.code==code,tostring(e))
+end
+fails("EINVAL","../escape","out.bin")
+fails("EINVAL","runtime/lib.bin","../out.bin")
+if require("@xtx/system/os").platform()=="windows" then
+    for _,path in {"C:out.bin","out.bin:stream","nul.txt","COM1",".. /out.bin"} do
+        fails("EINVAL","runtime/lib.bin",path)
+    end
+end
+fails("EINVAL","runtime/lib.bin","..\u{5c}out.bin")
+fails("ENOENT","main.luau","out.bin")
+fails("ENOENT","runtime/lib.bin","missing/out.bin")
+fails("EINVAL","runtime/lib.bin","out.bin",{sha256=string.rep("0",64)})
+assert(not fs.exists("out.bin"))
+fs.write("out.bin","old"):await()
+fails("EEXIST","runtime/lib.bin","out.bin")
+fails("EINVAL","runtime/lib.bin","out.bin",{overwrite=true,sha256="bad"})
+assert(fs.read("out.bin"):await()=="old")
+process.bundle.extract("runtime/lib.bin","out.bin",{overwrite=true,sha256=hash}):await()
+if fs.exists("link") then fails("EINVAL","runtime/lib.bin","link/leak.bin") end
+"#,
+    );
+    use sha2::{Digest, Sha256};
+    let data = (0..=255u8).cycle().take(2097152).collect::<Vec<_>>();
+    p.write("runtime/lib.bin", "");
+    fs::write(p.src.join("runtime/lib.bin"), &data).unwrap();
+    success(p.build(&["main.luau", "--include", "runtime/**", "--compress"]));
+    p.remove_sources();
+    #[cfg(windows)]
+    junction::create(&p.root, p.work.join("link")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&p.root, p.work.join("link")).unwrap();
+    success(p.run(&[&format!("{:x}", Sha256::digest(&data))]));
+    assert!(fs::read(p.work.join("out.bin")).unwrap() == data);
+    assert!(!p.root.join("leak.bin").exists());
+    assert_eq!(fs::read_dir(&p.work).unwrap().count(), 2);
+}
+
+#[cfg(windows)]
+fn check_windows(image: &[u8], subsystem: u16, level: &str) {
+    let p = u32::from_le_bytes(image[60..64].try_into().unwrap()) as usize;
+    assert_eq!(&image[p + 92..p + 94], &subsystem.to_le_bytes());
+    assert!(
+        memchr::memmem::find(
+            image,
+            format!(r#"<requestedExecutionLevel level="{level}""#).as_bytes()
+        )
+        .is_some()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_manifest_and_versions() {
+    let p = Project::new();
+    p.write("app.luau", "fs.write('gui.txt','ok'):await()");
+    p.write(
+        "xtpkg.toml",
+        r#"
+[build]
+entrypoint = "app.luau"
+[build.windows]
+subsystem = "windows"
+executionLevel = "highestAvailable"
+productName = "XTX test"
+fileVersion = "1.2.3.4"
+productVersion = "5.6.7"
+companyName = "LuauXTX"
+description = "Runtime test"
+"#,
+    );
+    success(p.build(&[]));
+    let image = fs::read(&p.app).unwrap();
+    check_windows(&image, 2, "highestAvailable");
+    for s in ["XTX test", "1.2.3.4", "5.6.7", "Runtime test", "LuauXTX"] {
+        let bytes = s
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(memchr::memmem::find(&image, &bytes).is_some());
+    }
+    success(p.build(&[
+        "--subsystem",
+        "console",
+        "--execution-level",
+        "requireAdministrator",
+    ]));
+    check_windows(&fs::read(&p.app).unwrap(), 3, "requireAdministrator");
+    // Only launch asInvoker. No test should display a consent dialog.
+    success(p.build(&["--execution-level", "asInvoker"]));
+    check_windows(&fs::read(&p.app).unwrap(), 2, "asInvoker");
+    success(p.run(&[]));
+    assert_eq!(fs::read_to_string(p.work.join("gui.txt")).unwrap(), "ok");
+    fails(p.build(&["--execution-level", "other"]), "executionLevel");
+    fails(p.build(&["--subsystem", "other"]), "subsystem");
 }
 
 #[test]
@@ -346,6 +469,50 @@ fn shared_runtime_compatibility() {
             .unwrap(),
     );
     let lib = p.app.with_file_name(libname);
+    #[cfg(windows)]
+    check_windows(&fs::read(&p.app).unwrap(), 3, "asInvoker");
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::*};
+        let missing = p.work.join("luauxtx.dll");
+        let path = format!(r"Software\XTX-discovery-{}", Uuid::new_v4());
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu
+            .create_subkey_with_flags(&path, KEY_WRITE | KEY_WOW64_64KEY)
+            .unwrap();
+        key.set_value("InstallPath", &"..").unwrap();
+        let bad = discovery::load_from(&missing, &path, false);
+        key.set_value("InstallPath", &lib.parent().unwrap().as_os_str())
+            .unwrap();
+        let user = discovery::load_from(&missing, &path, false);
+        let elevated = discovery::load_from(&missing, &path, true);
+        drop(key);
+        hkcu.delete_subkey_with_flags(path, KEY_WOW64_64KEY)
+            .unwrap();
+        assert!(bad.unwrap_err().contains("absolute local drive"));
+        assert!(user.is_ok(), "{user:?}");
+        assert!(!elevated.unwrap_err().contains("HKCU"));
+        drop(user);
+        let remote = p.work.join("registered.exe");
+        success(
+            Command::new(p.root.join(cli.file_name().unwrap()))
+                .current_dir(&p.src)
+                .args([
+                    "build",
+                    "app.luau",
+                    "--shared",
+                    "--installed-runtime",
+                    "--subsystem",
+                    "windows",
+                    "-o",
+                ])
+                .arg(&remote)
+                .output()
+                .unwrap(),
+        );
+        check_windows(&fs::read(remote).unwrap(), 2, "asInvoker");
+        assert!(!missing.exists());
+    }
     assert!(fs::metadata(&p.app).unwrap().len() < fs::metadata(&lib).unwrap().len());
     p.remove_sources();
     assert_eq!(success(p.run(&["works"])), "shared works\n");

@@ -17,6 +17,9 @@ const HELP: &str = "Usage: luauxtx build [entrypoint] [options]
   --include GLOB                Include extra modules or assets (repeatable)
   --exclude GLOB                Exclude project files (repeatable)
   --icon FILE.ico               Set Windows executable icon on Windows
+  --subsystem console|windows   Choose Windows console or GUI subsystem
+  --execution-level LEVEL       asInvoker (default), highestAvailable or requireAdministrator
+  --installed-runtime           Omit adjacent DLL for a shared Windows application
   --target TRIPLE               Use a prebuilt launcher for this target
   --native | --native-all | --no-native    Configure runtime JIT
 
@@ -41,6 +44,8 @@ struct Package {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Options {
+    windows: platform::Windows,
+    installed_runtime: Option<bool>,
     entrypoint: Option<String>,
     output: Option<String>,
     mode: Option<String>,
@@ -81,6 +86,9 @@ fn parse() -> Result<Option<Options>> {
             }
             "-o" | "--output" => opts.output = Some(value()?),
             "--target" => opts.target = Some(value()?),
+            "--subsystem" => opts.windows.subsystem = Some(value()?),
+            "--execution-level" => opts.windows.execution_level = Some(value()?),
+            "--installed-runtime" => opts.installed_runtime = Some(true),
             "--icon" => {
                 opts.metadata.insert("icon".into(), value()?);
             }
@@ -337,10 +345,29 @@ pub(crate) fn build() -> Result<()> {
     }
     let target = platform::target(cli.target.or(config.target).as_deref())?;
     let mut metadata = config.metadata;
-    let icon = cli
+    let pe = platform::suffix(&target) == ".exe";
+    let installed = cli
+        .installed_runtime
+        .or(config.installed_runtime)
+        .unwrap_or(false);
+    if installed && (!shared || !pe) {
+        return Err("--installed-runtime requires --shared and a Windows target".into());
+    }
+    if !pe && (cli.windows.subsystem.is_some() || cli.windows.execution_level.is_some()) {
+        return Err("Windows executable options require a Windows target".into());
+    }
+    let mut windows = if pe {
+        config.windows
+    } else {
+        platform::Windows::default()
+    };
+    windows.subsystem = cli.windows.subsystem.or(windows.subsystem);
+    windows.execution_level = cli.windows.execution_level.or(windows.execution_level);
+    windows.icon = cli
         .metadata
         .remove("icon")
         .map(PathBuf::from)
+        .or_else(|| windows.icon.take().map(|p| root.join(p)))
         .or_else(|| metadata.remove("icon").map(|p| root.join(p)));
     metadata.remove("icon");
     for (k, v) in [
@@ -453,7 +480,14 @@ pub(crate) fn build() -> Result<()> {
         imports,
     };
     let payload = index.encode(&data, cli.compress.or(config.compress).unwrap_or(false))?;
-    platform::emit(&output, &index.target, shared, icon.as_deref(), &payload)?;
+    platform::emit(
+        &output,
+        &index.target,
+        shared,
+        installed,
+        &windows,
+        &payload,
+    )?;
     println!(
         "Built {} ({} files, {} bundle bytes)",
         output.display(),

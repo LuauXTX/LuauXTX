@@ -1,7 +1,13 @@
 //! Minimal prebuilt host. No static dependency on the Luau VM or the compiler.
+#[cfg(windows)]
+#[path = "../package/discovery.rs"]
+mod discovery;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../package/launcher.rs"]
 mod launcher;
+#[cfg(windows)]
+#[path = "../winhost.rs"]
+mod winhost;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run() -> Result<(), String> {
@@ -26,9 +32,12 @@ fn run() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     let argv = args.iter().map(|a| a.as_ptr()).collect::<Vec<_>>();
     type Handle = *mut c_void;
-    // SAFETY: only load the adjacent trusted library, check its ABI before
+    // SAFETY: only load trusted runtime locations, check the ABI before
     // resolving v1 functions and keep it loaded until the handle is destroyed.
     unsafe {
+        #[cfg(windows)]
+        let lib: Library = discovery::load(&library)?;
+        #[cfg(not(windows))]
         let lib = Library::new(&library)
             .map_err(|e| format!("cannot load shared runtime {}: {e}", library.display()))?;
         let incompatible =

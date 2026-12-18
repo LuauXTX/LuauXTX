@@ -7,7 +7,7 @@ mod check;
 mod write;
 pub(super) use write::rename_path;
 
-fn error_parts(e: io::Error) -> (&'static str, Option<i32>, String) {
+pub(super) fn error_parts(e: io::Error) -> (&'static str, Option<i32>, String) {
     use io::ErrorKind::*;
     let raw = e.raw_os_error();
     let code = match e.kind() {
@@ -27,6 +27,8 @@ fn error_parts(e: io::Error) -> (&'static str, Option<i32>, String) {
     #[cfg(windows)]
     let code = match raw {
         Some(1314) => "EPERM",
+        Some(1223) => "ECANCELED",
+        Some(6) => "EBADF",
         Some(32 | 33) => "EBUSY",
         Some(1921) => "ELOOP",
         Some(17) => "EXDEV",
@@ -50,7 +52,7 @@ fn error_parts(e: io::Error) -> (&'static str, Option<i32>, String) {
     (code, raw, message)
 }
 
-fn run<T: IntoLuaMulti + Send + 'static>(
+pub(super) fn run<T: IntoLuaMulti + Send + 'static>(
     resolve: Function,
     reject: Function,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
@@ -65,6 +67,11 @@ fn run<T: IntoLuaMulti + Send + 'static>(
         });
     });
     Ok(())
+}
+
+pub(super) fn extract(path: &Path, data: &[u8], overwrite: bool) -> io::Result<()> {
+    check::check(path, true, true, true, false)?;
+    write::write(path, data, overwrite, true)
 }
 
 fn bytes(value: Value) -> Result<Vec<u8>> {

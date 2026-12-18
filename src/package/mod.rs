@@ -1,6 +1,7 @@
 mod abi;
 mod builder;
 pub mod launcher;
+mod pe;
 mod platform;
 
 use crate::{jit::Mode, resolution};
@@ -75,7 +76,7 @@ impl Index {
 fn key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
-fn valid_key(path: &str) -> bool {
+pub(crate) fn valid_key(path: &str) -> bool {
     !path.contains(['\\', ':', '\0']) && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
 }
 
@@ -170,6 +171,13 @@ impl Bundle {
         let start = self.start + r.offset;
         &self.bytes[start..start + r.length]
     }
+    pub(crate) fn asset(&self, name: &str) -> Option<&[u8]> {
+        self.index
+            .files
+            .get(name)
+            .filter(|r| !r.module)
+            .map(|r| self.data(r))
+    }
     pub(crate) fn module(&self, path: &Path) -> LuaResult<&[u8]> {
         let name = key(path);
         let r = self
@@ -255,13 +263,10 @@ impl Bundle {
         info.set(
             "read",
             lua.create_function(move |lua, name: String| {
-                let r = bundle
-                    .index
-                    .files
-                    .get(&name)
-                    .filter(|r| !r.module)
+                let data = bundle
+                    .asset(&name)
                     .ok_or_else(|| LuaError::runtime(format!("unknown embedded asset {name:?}")))?;
-                lua.create_string(bundle.data(r))
+                lua.create_string(data)
             })?,
         )?;
         let bundle = self.clone();

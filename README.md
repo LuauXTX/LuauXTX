@@ -52,6 +52,9 @@ default. Use `--native-all` to try compiling every eligible function or
 
 ## Package a native application
 
+See [installer APIs](docs/installer-apis.md) for registry access, UAC,
+Windows known folders, executable metadata and atomic asset extraction.
+
 Run these commands in a project with its xtpkg dependencies installed.
 
 ```powershell

@@ -10,6 +10,9 @@ pub mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod package;
 
+#[cfg(windows)]
+mod winhost;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod ffi;
 

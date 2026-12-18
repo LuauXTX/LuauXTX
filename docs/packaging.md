@@ -43,7 +43,9 @@ executable to another directory to test distribution.
 
 The shared library is `luauxtx.dll` on Windows, `libluauxtx.so` on Linux or
 `libluauxtx.dylib` on macOS. The launcher loads the absolute path beside its
-own executable. Keep the installation directory trusted. Building a second
+own executable first. Windows also supports [installed runtimes and GUI
+subsystems](installer-apis.md#pe-resources-and-installed-runtimes).
+Keep the installation directory trusted. Building a second
 app in the same folder reuses an identical library. Stage a fresh directory
 when upgrading a runtime. A different library already there stops the build.
 
@@ -257,12 +259,14 @@ launchers/
     libluauxtx.so
 ```
 
-Only the selected launcher is required. Shared builds also need its library.
+Only the selected launcher is required. Shared builds also need its library
+unless targeting a registered Windows runtime with `--installed-runtime`.
 Missing or incompatible artifacts stop packaging. The builder does not
 download launchers or translate native dependencies. Test on the destination
 OS, including its CPU, system libraries and graphics requirements.
 
-* Windows icon updates require an ICO file and a Windows host. Apply
+* Windows resource updates require a Windows host. See the
+  [manifest and version settings](installer-apis.md). Apply
   Authenticode signatures after packaging.
 * Preserve executable permissions when distributing Unix binaries. Use
   `chmod +x` after transferring from Windows if necessary.

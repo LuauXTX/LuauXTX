@@ -30,6 +30,9 @@ use crate::package::Bundle;
 use crate::resolution::{resolve_file, resolve_module};
 
 mod filesystem;
+mod installer;
+#[cfg(windows)]
+mod registry;
 
 mod standard_library {
     include!(concat!(env!("OUT_DIR"), "/standard_library.rs"));
@@ -239,6 +242,9 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     process.set("spawn", lua.create_function(|_, (command, args, options): (String, Option<Vec<String>>, Option<Table>)| { let mut child_command = std::process::Command::new(command); child_command.args(args.unwrap_or_default()); configure_process_command(&mut child_command, options)?; let child = child_command.spawn().map_err(LuaError::external)?; Ok(child.id() as i64) })?)?;
     process.set("exec", lua.create_function(|lua, (command, args, options): (String, Option<Vec<String>>, Option<Table>)| { let mut child_command = std::process::Command::new(command); child_command.args(args.unwrap_or_default()); configure_process_command(&mut child_command, options)?; let output = child_command.output().map_err(LuaError::external)?; let result = lua.create_table()?; result.set("code", output.status.code().unwrap_or(-1))?; result.set("stdout", String::from_utf8_lossy(&output.stdout).into_owned())?; result.set("stderr", String::from_utf8_lossy(&output.stderr).into_owned())?; Ok(result) })?)?;
     native.set("process", process.clone())?;
+    installer::install(lua, &native, &process)?;
+    #[cfg(windows)]
+    registry::install(lua, &native)?;
     // Resolve the drive's current directory without canonicalizing the target.
     // Windows maintains a separate working directory for each drive.
     #[cfg(windows)]
@@ -268,6 +274,13 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     )?;
 
     let promise = standard_table(lua, "async/promise", entry_directory, loader.clone())?;
+    standard_table(lua, "process", entry_directory, loader.clone())?;
+    if let Some(info) = globals.get::<Table>("process")?.get::<Option<Table>>("bundle")? {
+        let assets = standard_table(lua, "assets", entry_directory, loader.clone())?;
+        info.set_readonly(false);
+        for name in ["exists", "extract"] { info.set(name, assets.get::<Function>(name)?)?; }
+        info.set_readonly(true);
+    }
     let task = standard_table(lua, "async/task", entry_directory, loader.clone())?;
     let fs_api = standard_table(lua, "system/fs", entry_directory, loader.clone())?;
     let http = standard_table(lua, "net/http", entry_directory, loader)?;
