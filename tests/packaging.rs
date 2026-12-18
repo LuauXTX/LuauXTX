@@ -383,15 +383,30 @@ fn errors_and_bad_inputs() {
     // Modifying a signed Mach-O invalidates it before the loader can run.
     #[cfg(not(target_os = "macos"))]
     {
+        // Windows may keep the previous image mapped briefly after exit.
+        // Use a separate executable for each malformed bundle.
+        let run_invalid = |name: &str, bytes: &[u8], message: &str| {
+            let app = p
+                .app
+                .with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX));
+            fs::write(&app, bytes).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&app, fs::metadata(&p.app).unwrap().permissions()).unwrap();
+            fails(
+                Command::new(app)
+                    .current_dir(&p.work)
+                    .env("PATH", "")
+                    .output()
+                    .unwrap(),
+                message,
+            );
+        };
         image[start + 1] ^= 1;
-        fs::write(&p.app, &image).unwrap();
-        fails(p.run(&[]), "checksum mismatch");
+        run_invalid("checksum", &image, "checksum mismatch");
         image.truncate(start);
-        fs::write(&p.app, &image).unwrap();
-        fails(p.run(&[]), "truncated");
+        run_invalid("truncated", &image, "truncated");
         image[i + 64..i + 72].fill(255);
-        fs::write(&p.app, &image).unwrap();
-        fails(p.run(&[]), "invalid offset");
+        run_invalid("offset", &image, "invalid offset");
     }
 }
 
