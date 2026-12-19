@@ -69,9 +69,13 @@ pub(super) fn run<T: IntoLuaMulti + Send + 'static>(
     Ok(())
 }
 
-pub(super) fn extract(path: &Path, data: &[u8], overwrite: bool) -> io::Result<()> {
+pub(super) fn extract(
+    path: &Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     check::check(path, true, true, true, false)?;
-    write::write(path, data, overwrite, true)
+    write::atomic_write(path, overwrite, write)
 }
 
 fn bytes(value: Value) -> Result<Vec<u8>> {

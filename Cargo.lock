@@ -1494,6 +1494,7 @@ dependencies = [
  "libloading",
  "memchr",
  "mlua",
+ "object",
  "pollster",
  "reqwest",
  "rustix 1.1.6",
@@ -2010,6 +2011,15 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

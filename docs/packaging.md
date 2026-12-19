@@ -2,7 +2,8 @@
 
 Run `luauxtx build` on the developer machine. The builder compiles Luau files
 to bytecode, indexes the project and attaches it to a prebuilt native launcher.
-The recipient needs no LuauXTX installation, xtpkg, source tree or compiler.
+Recipients need no CLI, xtpkg, source tree or compiler. Shared builds need a
+compatible runtime library.
 Ordinary OS dependencies of the target launcher and any external programs
 your application starts still apply.
 
@@ -39,12 +40,13 @@ executable to another directory to test distribution.
 | Mode | Files to distribute | Use case |
 | --- | --- | --- |
 | `--standalone` (default) | One executable with LuauXTX and its standard library | Portable tools |
-| `--shared` | One small launcher per app plus a matching runtime library in the same directory | Several apps sharing a runtime |
+| `--shared` | One small launcher per app plus a matching runtime library in the same directory | Several apps in one directory |
+| `--shared --no-bundle-runtime` (Windows) | Only the launcher with its embedded application bundle | Apps using a centrally installed redistributable |
 
 The shared library is `luauxtx.dll` on Windows, `libluauxtx.so` on Linux or
 `libluauxtx.dylib` on macOS. The launcher loads the absolute path beside its
-own executable first. Windows also supports [installed runtimes and GUI
-subsystems](installer-apis.md#pe-resources-and-installed-runtimes).
+own executable first. Windows also supports [installed runtimes](#windows-runtime-discovery) and
+[GUI subsystems](installer-apis.md#pe-resources-and-installed-runtimes).
 Keep the installation directory trusted. Building a second
 app in the same folder reuses an identical library. Stage a fresh directory
 when upgrading a runtime. A different library already there stops the build.
@@ -72,6 +74,103 @@ cargo build --release --locked -p luauxtx --target x86_64-pc-windows-msvc
 
 Use the tools in `target/x86_64-pc-windows-msvc/release` for that distribution.
 Third-party DLLs may have their own runtime requirements.
+
+## Windows runtime discovery
+
+```powershell
+luauxtx build src/main.luau --standalone -o portable/rixcal.exe
+luauxtx build src/main.luau --shared -o local/rixcal.exe
+luauxtx build src/main.luau --shared --no-bundle-runtime -o installed/rixcal.exe
+```
+
+Both shared commands produce the same kind of launcher. The last command
+skips copying the DLL and works with just the CLI and shared launcher on
+the build machine. Use a fresh output folder. An existing DLL is left in
+place and still takes priority. Standalone builds reject this option.
+
+The Windows launcher tries the first compatible candidate in this order.
+
+1. `luauxtx.dll` beside the application executable.
+2. The current user's registration under `HKCU\Software\LuauXTX\Runtime\v1\x64`.
+3. The machine registration under `HKLM\Software\LuauXTX\Runtime\v1\x64`.
+
+The launcher reads the **64-bit registry view** and selects the application's
+architecture (`x64`, `arm64` or `x86`). It reads only the matching ABI and
+architecture key. It never scans unregistered directories. Each registration
+points to one DLL directory on a local drive.
+
+| Value | Registry type | Contents |
+| --- | --- | --- |
+| `InstallPath` | `REG_SZ` | Absolute directory containing `luauxtx.dll`, with folder names already expanded |
+| `RuntimeVersion` | `REG_SZ` | Exact DLL release from `runtime.json` field `version` |
+| `AbiVersion` | `REG_DWORD` | Numeric `abiVersion`, currently 1 |
+| `Architecture` | `REG_SZ` | `architecture` matching the key and executable |
+
+Legacy keys containing only `InstallPath` remain supported. Partial metadata
+or a version that disagrees with the DLL invalidates a modern registration.
+The launcher inspects the PE machine, required exports, target and compatibility
+records before loading. It uses an absolute path and restricts dependency lookup
+to the DLL directory and System32 with
+[LoadLibraryExW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw).
+Neither the working directory nor `PATH` supplies a runtime. The host checks
+the C ABI and asks the runtime to validate the actual bundle. A failed check
+allows the next candidate. Once execution begins the host never retries it.
+
+Elevated processes and processes whose token cannot be queried skip HKCU.
+Both local and machine DLLs must then reside under a native Program Files
+folder. The launcher checks the resolved DLL and directories up to that folder
+for trusted ownership and write permissions. It accepts administrators,
+LocalSystem and TrustedInstaller as owners and writers and fails closed on
+unrecognized grants. Protect the installation, its dependencies and registry
+key. Compatibility checks do not verify a publisher's identity.
+
+If no candidate works, the launcher exits unsuccessfully with the required
+ABI, architecture and individual failures. Console applications write to
+stderr. GUI applications display a native error dialog. The launcher never
+downloads or installs software.
+
+## Building a redistributable
+
+Run the export command from the installer project with the matching host
+runtime next to the developer CLI. This example embeds the two generated
+assets into a standalone installer project that already has an entrypoint.
+
+```powershell
+luauxtx build-runtime --output dist/runtime
+luauxtx build src/main.luau --standalone --subsystem windows --include "dist/runtime/**" -o xtsetup.exe
+```
+
+`build-runtime` (also `-o DIRECTORY` for the output) copies the same host
+library used by ordinary shared builds. It needs no application source.
+On Windows the files are `luauxtx.dll` and `runtime.json`. The JSON includes
+`version`, `abiVersion`, `architecture`, `platform`, `filename`, exact output file `size` in bytes, lowercase
+`sha256`, `target`, `bundleVersion`, `luauVersion`, `bytecodeVersion` and
+`bytecodeTypeVersion`. Run it with each architecture's toolchain. Identical
+outputs can be reused. Export a changed build into an empty directory.
+
+For a custom installer, follow these steps.
+
+1. Verify the source and sign the DLL before generating the final checksum.
+   Include any additional GUI assets alongside the runtime glob and sign
+   the finished executable. Use `@xtx/assets` to read the metadata.
+2. Resolve the base with `require("@xtx/system/os").knownFolder("LocalAppData")`
+   for a user install or `knownFolder("ProgramFiles")` for all users.
+   `luauxtx build-runtime --help` prints these locations on Windows.
+   The standard paths are `%LOCALAPPDATA%\LuauXTX\Runtime\v1\luauxtx.dll`
+   and `%ProgramFiles%\LuauXTX\Runtime\v1\luauxtx.dll`. For multiple
+   architectures use separate directories such as `v1\x64` and `v1\arm64`
+   and register each absolute directory. A new ABI uses a separate version
+   directory and registry branch.
+3. Create the directory with appropriate permissions. Use
+   `assets.extract("dist/runtime/luauxtx.dll", outputPath, {sha256 = metadata.sha256}):await()`.
+   For upgrades stage a new protected directory and keep the old files
+   until the switch succeeds. Never rely on an elevated install loading
+   assets from an untrusted directory.
+4. After verification use [the registry API](installer-apis.md#windows-registry)
+   with `{view = 64}` and the four fields above. Use HKCU for a per-user
+   install and HKLM with administrator consent for a machine install.
+   Restore the previous registration on failure. Remove only the matching
+   registration and owned files on uninstall.
 
 ## Build configuration
 
@@ -116,6 +215,9 @@ list. Quote patterns to prevent shell expansion.
 | positional file | `entrypoint` | Defaults to `[package].entry`. Must be a project `.lua` or `.luau` file. |
 | `-o PATH`, `--output PATH` | `output` | Defaults to the app name in the root, plus `.exe` for Windows. An explicit path is used as written. |
 | `--standalone`, `--shared` | `mode` | `standalone` or `shared` |
+| `--no-bundle-runtime`, `--installed-runtime` (alias) | `installed_runtime` | Skip staging the runtime DLL for a shared Windows target. Off by default. |
+| `--subsystem console`, `--subsystem windows` | `windows.subsystem` | Windows console (default) or graphical application. |
+| `--execution-level LEVEL` | `windows.executionLevel` | Windows manifest level. Use `asInvoker` (default), `highestAvailable` or `requireAdministrator`. |
 | `--debug`, `--release` | `profile` | `debug` (default, optimization 1, debug 2) or `release` (optimization 2, line info) |
 | `--strip`, `--no-strip` | `strip` | Omit bytecode debug info, including line numbers. Off by default. |
 | `--compress`, `--no-compress` | `compress` | Use zlib for the application bundle. Off by default. |
@@ -190,6 +292,10 @@ local settings = path.join(process.executableDir, "settings.json")
   project-relative asset name using `/`. Unknown assets and script names
   raise errors. `bundle.list()` returns the sorted asset names. Resources
   are read-only and stay in memory. No temporary project tree is created.
+* [Embedded asset APIs](installer-apis.md#assets-and-extraction) support
+  `isBundled()`, `stat`, `size`, `hash`, `readRange` and atomic extraction
+  with progress callbacks. Use `require("@xtx/assets").isBundled()` to
+  select your development or packaged code path.
 * `process.executable` and `process.executableDir` identify the running
   executable and installation directory. `process.cwd()` tracks the caller's
   working directory and changes made with `process.chdir`. The ordinary `fs`
@@ -260,7 +366,7 @@ launchers/
 ```
 
 Only the selected launcher is required. Shared builds also need its library
-unless targeting a registered Windows runtime with `--installed-runtime`.
+unless targeting a registered Windows runtime with `--no-bundle-runtime`.
 Missing or incompatible artifacts stop packaging. The builder does not
 download launchers or translate native dependencies. Test on the destination
 OS, including its CPU, system libraries and graphics requirements.
@@ -296,7 +402,11 @@ on an end-of-file footer, so a signature may follow the payload.
 
 Bytes 64 through 111 are zero in unused templates. The launcher bounds
 checks the range against file size and verifies the digest. The first payload
-byte is 0 for raw or 1 for a zlib stream covering all remaining content.
+byte selects the codec. Codec 0 stores raw files. New `--compress` builds
+use codec 2 with a plain index and independently compressed blocks. Codec 1
+is the legacy zlib stream covering the entire index and body. Current
+runtimes read all three. Deploy an updated shared runtime before shipping
+codec 2 apps. Older runtimes reject the new codec during bundle loading.
 The decoded content starts with a 32-bit index length, UTF-8 JSON index
 and contiguous file data. Stored and expanded bundles are limited to 256 MiB,
 the index to 16 MiB and each input import map to 2 MiB.
@@ -304,8 +414,13 @@ the index to 16 MiB and each input import map to 2 MiB.
 The index contains `version` (1), `luau`, `target`, `entry`, `profile`, `jit`,
 `shared`, `metadata`, `files` and `imports`. File keys are normalized UTF-8
 paths sorted in lexical order. Each record has `offset` relative to the data
-area, `length` and a boolean `module`. Modules contain Luau bytecode v9 with
-type encoding v3. Other records contain raw bytes. `imports` maps project
+area, uncompressed `length` and a boolean `module`. For codec 2, the optional
+`blocks` array gives strictly increasing end offsets relative to the start
+of that stored file. Its last entry gives the exact stored byte count. Each
+block is a zlib stream expanding to 256 KiB except for a possibly shorter
+last block. Absent blocks mean raw storage. Module bytecode is validated at
+startup. Assets remain in their stored representation until requested.
+Modules contain Luau bytecode v9 with type encoding v3. `imports` maps project
 directories (empty string for root) to alias-to-entrypoint maps. Stable key
 ordering and omission of timestamps and absolute build paths make the bundle
 reproducible with identical inputs and toolchains. Signing may change the
@@ -328,3 +443,24 @@ Load and execute return zero on success. On failure read the borrowed
 `luauxtx_shutdown`. Keep the library loaded for the process lifetime.
 `process.exit` terminates the host process. The ABI version and the bundle's
 Luau version, format, target and mode are independently checked.
+
+The release string is independent of the ABI. An older application can use
+a newer runtime with the same ABI, target, bundle format and Luau bytecode
+compatibility. Version 1 requires the exact Luau revision and bytecode
+header. A breaking change to the host contract requires a new ABI number.
+New builds export these additive queries.
+
+| C function | Result |
+| --- | --- |
+| `luauxtx_runtime_version()` | LuauXTX release string |
+| `luauxtx_abi_version()` | C ABI number (1) |
+| `luauxtx_bundle_version()` | Bundle format (1) |
+| `luauxtx_luau_version()` | Luau revision string (0.736) |
+| `luauxtx_bytecode_version()` | Bytecode version (9) |
+| `luauxtx_bytecode_type_version()` | Serialized type encoding (3) |
+
+Strings are borrowed for the DLL lifetime. The Windows loader recognizes
+original ABI v1 DLLs by their exported v1 target and revision record and
+complete original host API. These DLLs validate the bundle during load.
+Modern DLLs also expose the read-only compatibility record
+`luauxtx_runtime_info_v1` for inspection before code execution.

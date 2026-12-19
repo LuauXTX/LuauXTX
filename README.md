@@ -65,7 +65,10 @@ luauxtx build src/main.luau -o rixcal.exe
 
 Standalone builds contain the runtime, project bytecode and installed packages.
 Use `--include "assets/**"` for resources, or `--shared` to distribute several
-applications with one adjacent runtime library. See the
+applications with one adjacent runtime library. On Windows, build with
+`--shared --no-bundle-runtime` to use an installed runtime. Generate the
+[redistributable payload](docs/packaging.md#building-a-redistributable)
+with `luauxtx build-runtime --output dist/runtime`. See the
 [packaging guide](docs/packaging.md) for manifest settings, targets, permissions,
 the binary format and a [working xtcli project](examples/packaged-cli).
 

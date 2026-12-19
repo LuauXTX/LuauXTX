@@ -1,37 +1,33 @@
 mod abi;
+mod assets;
+use assets::Record;
 mod builder;
 pub mod launcher;
 mod pe;
 mod platform;
 
 use crate::{jit::Mode, resolution};
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use flate2::read::ZlibDecoder;
 use mlua::{Error as LuaError, Lua, Result as LuaResult, Table};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 pub(crate) use builder::build;
+pub(crate) use platform::build_runtime;
 type Result<T> = std::result::Result<T, String>;
-const VERSION: u32 = 1;
+const VERSION: u32 = launcher::BUNDLE_VERSION;
 const LUAU: &str = mlua::ffi::luau_version().unwrap();
 const _: () = assert!(
     matches!(LUAU.as_bytes(), b"0.736"),
     "review the launcher revision and bytecode header"
 );
 const MAX_INDEX: usize = 16 * 1024 * 1024;
-
-#[derive(Deserialize, Serialize)]
-struct Record {
-    offset: usize,
-    length: usize,
-    module: bool,
-}
 
 #[derive(Deserialize, Serialize)]
 struct Index {
@@ -50,25 +46,22 @@ struct Index {
 impl Index {
     fn encode(&self, data: &[u8], compress: bool) -> Result<Vec<u8>> {
         let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        if json.len() > MAX_INDEX || data.len() + json.len() + 5 > launcher::LIMIT {
+        let budget = launcher::LIMIT.saturating_sub(json.len() + 5);
+        if json.len() > MAX_INDEX
+            || data.len() > budget
+            || self
+                .files
+                .values()
+                .try_fold(budget, |left, r| left.checked_sub(r.length))
+                .is_none()
+        {
             return Err("application exceeds bundle or index size limit".into());
         }
-        let write = |w: &mut dyn Write| -> std::io::Result<()> {
-            w.write_all(&(json.len() as u32).to_le_bytes())?;
-            w.write_all(&json)?;
-            w.write_all(data)
-        };
-        let mut out = vec![compress as u8];
-        if compress {
-            let mut encoder = ZlibEncoder::new(out, Compression::default());
-            write(&mut encoder).map_err(|e| e.to_string())?;
-            out = encoder.finish().map_err(|e| e.to_string())?;
-        } else {
-            write(&mut out).map_err(|e| e.to_string())?;
-        }
-        if out.len() > launcher::LIMIT {
-            return Err("compressed bundle too large".into());
-        }
+        let mut out = Vec::with_capacity(data.len() + json.len() + 5);
+        out.push(if compress { 2 } else { 0 });
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(data);
         Ok(out)
     }
 }
@@ -84,14 +77,17 @@ pub(crate) struct Bundle {
     index: Index,
     bytes: Vec<u8>,
     start: usize,
+    legacy_compressed: bool,
     #[cfg(windows)]
     folded: std::collections::HashMap<String, String>,
 }
 
 impl Bundle {
     pub(crate) fn decode(bytes: Vec<u8>, shared: bool) -> Result<Self> {
+        let legacy_compressed = bytes.first() == Some(&1);
+        let blocked = bytes.first() == Some(&2);
         let (bytes, head) = match bytes.first() {
-            Some(0) => (bytes, 1usize),
+            Some(0 | 2) => (bytes, 1usize),
             Some(1) => {
                 let mut out = Vec::new();
                 let mut decoder = ZlibDecoder::new(&bytes[1..]);
@@ -112,7 +108,7 @@ impl Bundle {
             return Err("bundle size limit exceeded".into());
         }
         let start = head + 4 + size;
-        let index: Index =
+        let mut index: Index =
             serde_json::from_slice(bytes.get(head + 4..start).ok_or("truncated bundle index")?)
                 .map_err(|e| format!("invalid bundle index: {e}"))?;
         if index.version != VERSION
@@ -129,19 +125,30 @@ impl Bundle {
         let body = &bytes[start..];
         #[cfg(windows)]
         let mut folded = std::collections::HashMap::new();
-        for (name, record) in &index.files {
-            if !valid_key(name) || cursor != record.offset || record.length > body.len() - cursor {
+        let mut expanded = start;
+        for (name, record) in &mut index.files {
+            let stored = record.stored_len();
+            if !valid_key(name)
+                || cursor != record.offset
+                || stored > body.len() - cursor
+                || record.length > launcher::LIMIT - expanded
+            {
                 return Err(format!("invalid bundle name or range: {name}"));
             }
+            expanded += record.length;
+            record
+                .validate(&body[cursor..cursor + stored], blocked)
+                .map_err(|e| format!("{name}: {e}"))?;
             // Luau 0.736 emits bytecode v9 with type encoding v3.
-            if record.module && (record.length < 3 || body[cursor..cursor + 2] != [9, 3]) {
+            if record.module && (record.length < 3 || record.data(body)[..2] != launcher::BYTECODE)
+            {
                 return Err(format!("incompatible Luau bytecode in {name}"));
             }
             #[cfg(windows)]
             if folded.insert(name.to_lowercase(), name.clone()).is_some() {
                 return Err(format!("ambiguous bundle name {name}"));
             }
-            cursor += record.length;
+            cursor += stored;
         }
         if cursor != body.len() || !index.files.get(&index.entry).is_some_and(|r| r.module) {
             return Err("invalid bundle length or missing entrypoint".into());
@@ -162,22 +169,12 @@ impl Bundle {
             index,
             bytes,
             start,
+            legacy_compressed,
             #[cfg(windows)]
             folded,
         })
     }
 
-    fn data(&self, r: &Record) -> &[u8] {
-        let start = self.start + r.offset;
-        &self.bytes[start..start + r.length]
-    }
-    pub(crate) fn asset(&self, name: &str) -> Option<&[u8]> {
-        self.index
-            .files
-            .get(name)
-            .filter(|r| !r.module)
-            .map(|r| self.data(r))
-    }
     pub(crate) fn module(&self, path: &Path) -> LuaResult<&[u8]> {
         let name = key(path);
         let r = self
@@ -186,7 +183,7 @@ impl Bundle {
             .get(&name)
             .filter(|r| r.module)
             .ok_or_else(|| LuaError::runtime(format!("missing bundled module {name}")))?;
-        Ok(self.data(r))
+        Ok(r.data(&self.bytes[self.start..]))
     }
     pub(crate) fn resolve(
         &self,
@@ -266,7 +263,7 @@ impl Bundle {
                 let data = bundle
                     .asset(&name)
                     .ok_or_else(|| LuaError::runtime(format!("unknown embedded asset {name:?}")))?;
-                lua.create_string(data)
+                lua.create_string(data.read(0..data.size()).map_err(LuaError::external)?)
             })?,
         )?;
         let bundle = self.clone();
@@ -337,11 +334,12 @@ mod tests {
                     offset: 0,
                     length: code.len(),
                     module: true,
+                    ..Record::default()
                 },
             )]),
             imports: BTreeMap::new(),
         };
-        let decode = |i: &Index| Bundle::decode(i.encode(&code, true).unwrap(), false);
+        let decode = |i: &Index| Bundle::decode(i.encode(&code, true)?, false);
         assert!(decode(&index).is_ok());
         assert!(Bundle::decode(index.encode(&code, false).unwrap(), true).is_err());
         let mut bad = code.clone();
@@ -376,8 +374,68 @@ mod tests {
                 offset: 0,
                 length: usize::MAX,
                 module: true,
+                ..Record::default()
             },
         );
         assert!(decode(&index).is_err());
+    }
+
+    #[test]
+    fn legacy_and_indexed_asset_corruption() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let code = mlua::chunk::Compiler::new().compile("return true").unwrap();
+        let mut index = Index {
+            version: VERSION,
+            luau: LUAU.into(),
+            target: launcher::TARGET.into(),
+            entry: "a.lua".into(),
+            profile: "debug".into(),
+            jit: "off".into(),
+            shared: false,
+            metadata: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            files: BTreeMap::new(),
+        };
+        let mut body = Vec::new();
+        index.files.insert(
+            "a.lua".into(),
+            Record::append(&mut body, &code, true, false).unwrap(),
+        );
+        index.files.insert(
+            "b".into(),
+            Record::append(&mut body, b"abc", false, false).unwrap(),
+        );
+        let raw = index.encode(&body, false).unwrap();
+        let mut legacy = ZlibEncoder::new(vec![1], Compression::default());
+        legacy.write_all(&raw[1..]).unwrap();
+        let decoded = Bundle::decode(legacy.finish().unwrap(), false).unwrap();
+        let asset = decoded.asset("b").unwrap();
+        assert!(asset.compressed() && asset.stored_size().is_none());
+        assert_eq!(&*asset.read(1..3).unwrap(), b"bc");
+
+        body.truncate(code.len());
+        let original = vec![42; 256 * 1024 + 3];
+        let mut file = Record::append(&mut body, &original, false, true).unwrap();
+        let first = file.blocks[0];
+        file.blocks[0] = 0;
+        index.files.insert("b".into(), file);
+        assert!(Bundle::decode(index.encode(&body, true).unwrap(), false).is_err());
+        index.files.get_mut("b").unwrap().blocks[0] = first;
+        assert!(Bundle::decode(index.encode(&body, false).unwrap(), false).is_err());
+        // Damage one block without changing the index. Looking up metadata
+        // and reading the other block must not inflate this block.
+        body[code.len()] ^= 0xff;
+        let decoded = Bundle::decode(index.encode(&body, true).unwrap(), false).unwrap();
+        let asset = decoded.asset("b").unwrap();
+        assert_eq!(asset.stored_size(), Some(body.len() - code.len()));
+        assert_eq!(asset.size(), original.len());
+        assert_eq!(
+            &*asset.read(original.len() - 3..original.len()).unwrap(),
+            &[42; 3]
+        );
+        assert!(asset.read(0..1).is_err());
+        assert!(asset.hash("sha256").is_err());
+        assert!(asset.read(0..usize::MAX).is_err());
     }
 }

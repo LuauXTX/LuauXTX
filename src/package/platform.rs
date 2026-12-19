@@ -69,7 +69,7 @@ fn slot(image: &[u8], target: &str, shared: bool) -> Result<usize> {
     Ok(i)
 }
 
-fn install_runtime(from: &Path, to: &Path, target: &str) -> Result<()> {
+fn runtime_image(from: &Path, target: &str, redistributable: bool) -> Result<Vec<u8>> {
     if !from.is_file() {
         return Err(format!(
             "shared runtime unavailable: {}. Install the matching launcher and runtime library.",
@@ -77,31 +77,118 @@ fn install_runtime(from: &Path, to: &Path, target: &str) -> Result<()> {
         ));
     }
     let image = fs::read(from).map_err(|e| e.to_string())?;
-    if memchr::memmem::find(&image, &super::abi::runtime_template(target)).is_none() {
+    #[cfg(windows)]
+    if target == launcher::TARGET {
+        let release = launcher::inspection::inspect(image.as_slice())?;
+        if redistributable && release.as_deref() != Some(launcher::RELEASE) {
+            return Err(format!(
+                "expected a matching {} runtime beside the CLI",
+                launcher::RELEASE
+            ));
+        }
+        return Ok(image);
+    }
+    // Other platforms and cross-target builds use the portable template.
+    if memchr::memmem::find(&image, &launcher::runtime_template(target)).is_none() {
         return Err(format!(
             "incompatible prebuilt runtime for {target}: {}",
             from.display()
         ));
     }
-    if to.exists() {
-        if fs::canonicalize(from).map_err(|e| e.to_string())?
-            == fs::canonicalize(to).map_err(|e| e.to_string())?
-            || (fs::metadata(to).map_err(|e| e.to_string())?.len() == image.len() as u64
-                && image == fs::read(to).map_err(|e| e.to_string())?)
+    if redistributable && memchr::memmem::find(&image, &launcher::runtime_info()).is_none() {
+        return Err(format!(
+            "expected a matching {} runtime beside the CLI",
+            launcher::RELEASE
+        ));
+    }
+    Ok(image)
+}
+
+// Return true only when this invocation created the file.
+fn write_new(to: &Path, image: &[u8]) -> Result<bool> {
+    if to.try_exists().map_err(|e| e.to_string())? {
+        if fs::metadata(to).map_err(|e| e.to_string())?.len() == image.len() as u64
+            && image == fs::read(to).map_err(|e| e.to_string())?
         {
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!(
-            "a different shared runtime already exists at {}",
+            "a different shared runtime or metadata file already exists at {}",
             to.display()
         ));
     }
     let mut file = fs::File::create_new(to).map_err(|e| e.to_string())?;
-    if let Err(e) = file.write_all(&image) {
+    if let Err(e) = file.write_all(image) {
         drop(file);
         let _ = fs::remove_file(to);
         return Err(e.to_string());
     }
+    Ok(true)
+}
+
+pub(crate) fn build_runtime() -> Result<()> {
+    let mut args = env::args_os().skip(2);
+    let mut output = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!(
+                    "Usage: luauxtx build-runtime --output DIRECTORY\nExport the host shared runtime and runtime.json. No application or installation is required."
+                );
+                #[cfg(windows)]
+                for folder in ["LocalAppData", "ProgramFiles"] {
+                    if let Ok(base) = crate::winhost::folder(folder) {
+                        println!(
+                            "{folder}: {base}\\LuauXTX\\Runtime\\v{}\\luauxtx.dll",
+                            launcher::ABI_VERSION
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            Some("-o" | "--output") if output.is_none() => {
+                let dir = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.to_string_lossy().starts_with('-'))
+                    .ok_or("missing directory after --output")?;
+                output = Some(PathBuf::from(dir));
+            }
+            _ => return Err(format!("unexpected build-runtime argument {arg:?}")),
+        }
+    }
+    let dir = output.ok_or("usage: luauxtx build-runtime --output DIRECTORY")?;
+    let name = runtime_name(launcher::TARGET);
+    let source = env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name(name);
+    let image = runtime_image(&source, launcher::TARGET, true)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dll = dir.join(name);
+    let created = write_new(&dll, &image)?;
+    let metadata = || -> Result<()> {
+        let size = fs::metadata(&dll)
+            .map_err(|e| format!("{}: {e}", dll.display()))?
+            .len();
+        let mut json = serde_json::to_vec_pretty(&serde_json::json!({
+            "version":launcher::RELEASE, "abiVersion":launcher::ABI_VERSION,
+            "architecture":launcher::architecture(), "platform":env::consts::OS,
+            "filename":name, "size":size, "sha256":format!("{:x}",Sha256::digest(&image)),
+            "bundleVersion":launcher::BUNDLE_VERSION, "luauVersion":super::LUAU,
+            "bytecodeVersion":launcher::BYTECODE[0], "bytecodeTypeVersion":launcher::BYTECODE[1],
+            "target":launcher::TARGET,
+        }))
+        .map_err(|e| e.to_string())?;
+        json.push(b'\n');
+        write_new(&dir.join("runtime.json"), &json)?;
+        Ok(())
+    };
+    if let Err(e) = metadata() {
+        if created {
+            let _ = fs::remove_file(&dll);
+        }
+        return Err(e);
+    }
+    println!("Exported {name} and runtime.json to {}", dir.display());
     Ok(())
 }
 
@@ -258,7 +345,8 @@ pub(super) fn emit(
                 return Err("output conflicts with shared runtime".into());
             }
             if !installed {
-                install_runtime(&base.join(lib), &parent.join(lib), target)?;
+                let image = runtime_image(&base.join(lib), target, false)?;
+                write_new(&parent.join(lib), &image)?;
             }
         }
         fs::rename(&temp, output).map_err(|e| format!("cannot publish {}: {e}", output.display()))

@@ -1,5 +1,9 @@
 //! Run the real CLI against a freshly built native library on each host.
 mod common;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/winhost.rs"]
+mod winhost;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -89,6 +93,16 @@ fn native_library() {
             .args(["build", "main.luau", mode, "-o"])
             .arg(&app));
         let denied = Command::new(&app).arg(&library).output().unwrap();
+        #[cfg(windows)]
+        if mode == "--shared"
+            && winhost::elevated().unwrap()
+            && String::from_utf8_lossy(&denied.stderr).contains("LuauXTX Runtime Required")
+        {
+            // An elevated runner cannot load the user-writable staging DLL.
+            assert!(!denied.status.success());
+            assert!(String::from_utf8_lossy(&denied.stderr).contains("Program Files"));
+            continue;
+        }
         assert!(
             !denied.status.success()
                 && String::from_utf8_lossy(&denied.stderr).contains("--luauxtx-allow-ffi"),

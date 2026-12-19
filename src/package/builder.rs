@@ -19,7 +19,8 @@ const HELP: &str = "Usage: luauxtx build [entrypoint] [options]
   --icon FILE.ico               Set Windows executable icon on Windows
   --subsystem console|windows   Choose Windows console or GUI subsystem
   --execution-level LEVEL       asInvoker (default), highestAvailable or requireAdministrator
-  --installed-runtime           Omit adjacent DLL for a shared Windows application
+  --no-bundle-runtime           Omit adjacent DLL for a shared Windows application
+  --installed-runtime           Alias for --no-bundle-runtime
   --target TRIPLE               Use a prebuilt launcher for this target
   --native | --native-all | --no-native    Configure runtime JIT
 
@@ -88,7 +89,7 @@ fn parse() -> Result<Option<Options>> {
             "--target" => opts.target = Some(value()?),
             "--subsystem" => opts.windows.subsystem = Some(value()?),
             "--execution-level" => opts.windows.execution_level = Some(value()?),
-            "--installed-runtime" => opts.installed_runtime = Some(true),
+            "--installed-runtime" | "--no-bundle-runtime" => opts.installed_runtime = Some(true),
             "--icon" => {
                 opts.metadata.insert("icon".into(), value()?);
             }
@@ -351,7 +352,10 @@ pub(crate) fn build() -> Result<()> {
         .or(config.installed_runtime)
         .unwrap_or(false);
     if installed && (!shared || !pe) {
-        return Err("--installed-runtime requires --shared and a Windows target".into());
+        return Err(
+            "--no-bundle-runtime / --installed-runtime requires --shared and a Windows target"
+                .into(),
+        );
     }
     if !pe && (cli.windows.subsystem.is_some() || cli.windows.execution_level.is_some()) {
         return Err("Windows executable options require a Windows target".into());
@@ -442,6 +446,8 @@ pub(crate) fn build() -> Result<()> {
         });
     let mut files = BTreeMap::new();
     let mut data = Vec::new();
+    let compress = cli.compress.or(config.compress).unwrap_or(false);
+    let mut expanded = 0;
     for (name, path) in inputs.files {
         if fs::metadata(&path).map_err(|e| e.to_string())?.len() > launcher::LIMIT as u64 {
             return Err(format!("{name}: file exceeds bundle size limit"));
@@ -454,18 +460,11 @@ pub(crate) fn build() -> Result<()> {
         } else {
             raw
         };
-        if data.len() + bytes.len() > launcher::LIMIT {
+        expanded += bytes.len();
+        if expanded > launcher::LIMIT {
             return Err("bundle exceeds 256 MiB".into());
         }
-        files.insert(
-            name,
-            Record {
-                offset: data.len(),
-                length: bytes.len(),
-                module,
-            },
-        );
-        data.extend_from_slice(&bytes);
+        files.insert(name, Record::append(&mut data, &bytes, module, compress)?);
     }
     let index = Index {
         version: VERSION,
@@ -479,7 +478,7 @@ pub(crate) fn build() -> Result<()> {
         files,
         imports,
     };
-    let payload = index.encode(&data, cli.compress.or(config.compress).unwrap_or(false))?;
+    let payload = index.encode(&data, compress)?;
     platform::emit(
         &output,
         &index.target,

@@ -15,17 +15,40 @@ pub struct Runtime {
 
 // Searchable without loading or executing a possibly foreign architecture.
 #[unsafe(no_mangle)]
-pub static luauxtx_runtime_template_v1: launcher::Slot = runtime_template(launcher::TARGET);
+pub static luauxtx_runtime_template_v1: launcher::Slot =
+    launcher::runtime_template(launcher::TARGET);
 
-pub(super) const fn runtime_template(target: &str) -> launcher::Slot {
-    let mut slot = launcher::template(target, true);
-    slot[16] = b'R';
-    slot
-}
+#[unsafe(no_mangle)]
+pub static luauxtx_runtime_info_v1: [u8; 96] = launcher::runtime_info();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn luauxtx_abi_version() -> u32 {
-    1
+    launcher::ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn luauxtx_runtime_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn luauxtx_luau_version() -> *const c_char {
+    launcher::REVISION.as_ptr().cast()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn luauxtx_bundle_version() -> u32 {
+    launcher::BUNDLE_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn luauxtx_bytecode_version() -> u32 {
+    launcher::BYTECODE[0].into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn luauxtx_bytecode_type_version() -> u32 {
+    launcher::BYTECODE[1].into()
 }
 
 #[unsafe(no_mangle)]

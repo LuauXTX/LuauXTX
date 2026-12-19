@@ -1,7 +1,12 @@
 use super::{Bundle, filesystem};
 use mlua::{Error, Function, Lua, Result, Table};
 use sha2::{Digest, Sha256};
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+};
+use tokio::sync::watch;
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned())
@@ -60,22 +65,82 @@ fn extract(
     path: &Path,
     overwrite: bool,
     digest: Option<&str>,
-) -> io::Result<()> {
+    progress: Option<watch::Sender<(usize, usize)>>,
+) -> io::Result<usize> {
     if !crate::package::valid_key(name) {
         return Err(invalid("expected a normalized project-relative asset path"));
     }
-    let bytes = bundle
+    let asset = bundle
         .asset(name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown embedded asset"))?;
     if let Some(hash) = digest {
         if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(invalid("expected a SHA-256 hex digest"));
         }
-        if !format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(hash) {
-            return Err(invalid("asset SHA-256 checksum mismatch"));
-        }
     }
-    filesystem::extract(path, bytes, overwrite)
+    let total = asset.size();
+    filesystem::extract(path, overwrite, |file| {
+        let mut hash = digest.map(|_| Sha256::new());
+        let mut written = 0;
+        asset.chunks(|chunk| {
+            file.write_all(chunk)?;
+            if let Some(h) = &mut hash {
+                h.update(chunk);
+            }
+            written += chunk.len();
+            if written < total {
+                if let Some(tx) = &progress {
+                    let _ = tx.send((written, total));
+                }
+            }
+            Ok(())
+        })?;
+        if let (Some(expected), Some(hash)) = (digest, hash) {
+            if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
+                return Err(invalid("asset SHA-256 checksum mismatch"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(total)
+}
+
+// Only counters cross threads. A watch channel coalesces intermediate updates
+// while a slow/yielding observer is busy. Completion follows the atomic rename.
+fn run_extract(
+    ok: Function,
+    err: Function,
+    callback: Option<Function>,
+    work: impl FnOnce(Option<watch::Sender<(usize, usize)>>) -> io::Result<usize> + Send + 'static,
+) -> Result<()> {
+    let Some(callback) = callback else {
+        return filesystem::run(ok, err, move || work(None).map(|_| ()));
+    };
+    tokio::task::spawn_local(async move {
+        let (tx, mut rx) = watch::channel((0, 0));
+        let job = tokio::task::spawn_blocking(move || work(Some(tx)));
+        let mut observing = true;
+        while rx.changed().await.is_ok() {
+            let counters = *rx.borrow_and_update();
+            if let Err(e) = callback.call_async::<()>(counters).await {
+                eprintln!("luauxtx: assets.extract progress callback failed: {e}");
+                observing = false;
+                break;
+            }
+        }
+        match job.await.unwrap_or_else(|e| Err(io::Error::other(e))) {
+            Ok(total) => {
+                if observing {
+                    if let Err(e) = callback.call_async::<()>((total, total)).await {
+                        eprintln!("luauxtx: assets.extract progress callback failed: {e}");
+                    }
+                }
+                super::settle(ok.call(()));
+            }
+            Err(e) => super::settle(err.call(filesystem::error_parts(e))),
+        }
+    });
+    Ok(())
 }
 
 pub(super) fn install(lua: &Lua, native: &Table, process: &Table) -> Result<()> {
@@ -85,15 +150,61 @@ pub(super) fn install(lua: &Lua, native: &Table, process: &Table) -> Result<()> 
             "asset_exists",
             lua.create_function(move |_, name: String| Ok(index.asset(&name).is_some()))?,
         )?;
+        let index = bundle.clone();
+        native.set(
+            "asset_stat",
+            lua.create_function(move |lua, name: String| {
+                let asset = index
+                    .asset(&name)
+                    .ok_or_else(|| Error::runtime("unknown embedded asset"))?;
+                let info = lua.create_table()?;
+                info.set("path", name)?;
+                info.set("size", asset.size())?;
+                info.set("storedSize", asset.stored_size())?;
+                info.set("compressed", asset.compressed())?;
+                Ok(info)
+            })?,
+        )?;
+        let index = bundle.clone();
+        native.set(
+            "asset_size",
+            lua.create_function(move |_, name: String| {
+                Ok(index.asset(&name).map(|asset| asset.size()))
+            })?,
+        )?;
+        let index = bundle.clone();
+        native.set(
+            "asset_hash",
+            lua.create_function(move |_, (name, algorithm): (String, String)| {
+                let asset = index
+                    .asset(&name)
+                    .ok_or_else(|| Error::runtime("unknown embedded asset"))?;
+                asset.hash(&algorithm).map_err(Error::external)
+            })?,
+        )?;
+        let index = bundle.clone();
+        native.set(
+            "asset_range",
+            lua.create_function(move |lua, (name, offset, length): (String, usize, usize)| {
+                let asset = index
+                    .asset(&name)
+                    .ok_or_else(|| Error::runtime("unknown embedded asset"))?;
+                let end = offset
+                    .checked_add(length)
+                    .ok_or_else(|| Error::runtime("asset range overflow"))?;
+                lua.create_string(asset.read(offset..end).map_err(Error::external)?)
+            })?,
+        )?;
         native.set(
             "asset_extract",
             lua.create_function(
                 move |_,
-                      (name, path, overwrite, digest, ok, err): (
+                      (name, path, overwrite, digest, progress, ok, err): (
                     String,
                     String,
                     bool,
                     Option<String>,
+                    Option<Function>,
                     Function,
                     Function,
                 )| {
@@ -111,8 +222,15 @@ pub(super) fn install(lua: &Lua, native: &Table, process: &Table) -> Result<()> 
                     } else {
                         Err(invalid("invalid extraction path"))
                     };
-                    filesystem::run(ok, err, move || {
-                        extract(&bundle, &name, &absolute?, overwrite, digest.as_deref())
+                    run_extract(ok, err, progress, move |updates| {
+                        extract(
+                            &bundle,
+                            &name,
+                            &absolute?,
+                            overwrite,
+                            digest.as_deref(),
+                            updates,
+                        )
                     })
                 },
             )?,
@@ -152,7 +270,7 @@ pub(super) fn install(lua: &Lua, native: &Table, process: &Table) -> Result<()> 
         lua.create_function(|_, _name: String| -> Result<String> {
             #[cfg(windows)]
             {
-                windows::folder(&_name).map_err(Error::external)
+                crate::winhost::folder(&_name).map_err(Error::external)
             }
             #[cfg(not(windows))]
             {
@@ -196,10 +314,7 @@ pub(super) fn install(lua: &Lua, native: &Table, process: &Table) -> Result<()> 
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::{
-        mem::size_of,
-        ptr::{null, null_mut},
-    };
+    use std::{mem::size_of, ptr::null};
     use windows_sys::{
         Wdk::System::SystemServices::RtlGetVersion,
         Win32::{
@@ -222,46 +337,6 @@ mod windows {
             "{}.{}.{}",
             info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
         ))
-    }
-    pub fn folder(name: &str) -> io::Result<String> {
-        let id = match name {
-            "ProgramFiles" => FOLDERID_ProgramFiles,
-            "ProgramFilesX86" => FOLDERID_ProgramFilesX86,
-            "ProgramData" => FOLDERID_ProgramData,
-            "LocalAppData" => FOLDERID_LocalAppData,
-            "RoamingAppData" => FOLDERID_RoamingAppData,
-            "StartMenu" => FOLDERID_StartMenu,
-            "CommonStartMenu" => FOLDERID_CommonStartMenu,
-            "Programs" => FOLDERID_Programs,
-            "CommonPrograms" => FOLDERID_CommonPrograms,
-            "Desktop" => FOLDERID_Desktop,
-            "PublicDesktop" => FOLDERID_PublicDesktop,
-            "Documents" => FOLDERID_Documents,
-            "Downloads" => FOLDERID_Downloads,
-            "Profile" => FOLDERID_Profile,
-            "Windows" => FOLDERID_Windows,
-            "System" => FOLDERID_System,
-            _ => return Err(invalid("unknown Windows known folder")),
-        };
-        // SAFETY: the shell allocates a terminated path with the COM allocator.
-        unsafe {
-            let mut path = null_mut();
-            let hr = SHGetKnownFolderPath(&id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut path);
-            let result = if hr < 0 || path.is_null() {
-                Err(io::Error::other(format!(
-                    "SHGetKnownFolderPath({name}) failed: {hr:#x}"
-                )))
-            } else {
-                let mut len = 0;
-                while *path.add(len) != 0 {
-                    len += 1;
-                }
-                String::from_utf16(std::slice::from_raw_parts(path, len))
-                    .map_err(|_| invalid("invalid UTF-16 folder name"))
-            };
-            CoTaskMemFree(path.cast());
-            result
-        }
     }
     // Quote every argument according to the Windows CRT backslash rules.
     fn quote(s: &str) -> String {

@@ -13,6 +13,13 @@ use uuid::Uuid;
 #[path = "../src/package/discovery.rs"]
 mod discovery;
 #[cfg(windows)]
+#[path = "common/redistributable.rs"]
+mod redistributable;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/package/shared.rs"]
+mod shared;
+#[cfg(windows)]
 #[path = "../src/winhost.rs"]
 mod winhost;
 
@@ -93,16 +100,51 @@ impl Drop for Project {
 
 #[test]
 fn binary_extraction_and_checksums() {
+    exercise_assets(true, false);
+    #[cfg(windows)]
+    let shared = !winhost::elevated().unwrap();
+    #[cfg(not(windows))]
+    let shared = true;
+    exercise_assets(false, shared);
+}
+
+fn exercise_assets(compressed: bool, shared: bool) {
     let p = Project::new();
     p.write(
         "main.luau",
         r#"
-local hash=...
+local hash,codec=...
 local assets=require("@xtx/assets")
 assert(assets==require("@luauxtx/assets"))
 assert(assets.exists("runtime/lib.bin") and process.bundle.exists("runtime/lib.bin"))
 assert(not assets.exists("../lib.bin") and not assets.exists("main.luau"))
-assert(#assets.list()==1 and #assets.read("runtime/lib.bin")==2097152)
+local file, empty = "runtime/lib.bin","runtime/empty.bin"
+local b=process.bundle
+assert(assets.isBundled() and b.isBundled() and #assets.list()==2)
+local info=assets.stat(file)
+assert(info.path==file and info.size==2097152 and b.size(file)==info.size)
+assert(info.compressed==(codec=="compressed"))
+assert(if info.compressed then info.storedSize>0 and info.storedSize<info.size else info.storedSize==info.size)
+assert(b.stat(file).storedSize==info.storedSize)
+assert(#assets.read(file)==info.size and assets.hash(file,"sha256")==hash)
+assert(b.hash(file,"sha256")==hash and #assets.hash(file,"sha512")==128)
+assert(assets.readRange(file,262142,4)=="\xfe\xff\0\1")
+assert(b.readRange(file,info.size-2,2)=="\xfe\xff")
+assert(assets.readRange(file,0,0)=="" and assets.readRange(file,info.size,0)=="")
+assert(assets.size(empty)==0 and assets.stat(empty).storedSize==0 and assets.readRange(empty,0,0)=="")
+assert(assets.hash(empty,"sha256")=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+local function invalid(code,f,...)
+    local ok,e=pcall(f,...)
+    assert(not ok and type(e)=="table" and e.code==code,tostring(e))
+end
+for _,r in {{-1,1},{0,-1},{0.5,1},{0,1.5},{0,0/0},{math.huge,1},{0,2^54},{info.size,1},{info.size+1,0},{"0",1}} do
+    invalid("EINVAL",assets.readRange,file,r[1],r[2])
+end
+invalid("EINVAL",assets.hash,file,"unknown")
+invalid("ENOENT",assets.hash,"nonexistent","sha256")
+invalid("ENOENT",assets.readRange,"main.luau",0,0)
+invalid("ENOENT",assets.stat,"missing")
+invalid("ENOENT",assets.size,"missing")
 local function fails(code,name,path,opts)
     local ok,e=pcall(function() assets.extract(name,path,opts):await() end)
     assert(not ok and type(e)=="table" and e.operation=="extract" and e.code==code,tostring(e))
@@ -123,7 +165,26 @@ fs.write("out.bin","old"):await()
 fails("EEXIST","runtime/lib.bin","out.bin")
 fails("EINVAL","runtime/lib.bin","out.bin",{overwrite=true,sha256="bad"})
 assert(fs.read("out.bin"):await()=="old")
-process.bundle.extract("runtime/lib.bin","out.bin",{overwrite=true,sha256=hash}):await()
+fails("EINVAL",file,"out.bin",{onProgress=true})
+local complete=false
+fails("EINVAL",file,"out.bin",{overwrite=true,sha256=string.rep("a",64),onProgress=function(done,total)
+    if done==total then complete=true end
+end})
+assert(not complete and fs.read("out.bin"):await()=="old")
+local calls,last,valid=0,0,true
+process.bundle.extract(file,"out.bin",{overwrite=true,sha256=hash,onProgress=function(done,total)
+    if done<=last or done>total or total~=info.size then valid=false end
+    if calls==0 then task.wait(0.001) end
+    calls+=1
+    last=done
+end}):await()
+assert(valid and last==info.size and calls>=2)
+local zero=false
+assets.extract(empty,"empty.bin",{onProgress=function(done,total)
+    zero=done==0 and total==0
+end}):await()
+assert(zero)
+assets.extract(empty,"empty.bin",{overwrite=true,onProgress=function() error("observer failure") end}):await()
 if fs.exists("link") then fails("EINVAL","runtime/lib.bin","link/leak.bin") end
 "#,
     );
@@ -131,16 +192,41 @@ if fs.exists("link") then fails("EINVAL","runtime/lib.bin","link/leak.bin") end
     let data = (0..=255u8).cycle().take(2097152).collect::<Vec<_>>();
     p.write("runtime/lib.bin", "");
     fs::write(p.src.join("runtime/lib.bin"), &data).unwrap();
-    success(p.build(&["main.luau", "--include", "runtime/**", "--compress"]));
+    p.write("runtime/empty.bin", "");
+    let (cli, _) = common::stage_runtime(&p.root);
+    success(
+        Command::new(cli)
+            .current_dir(&p.src)
+            .args([
+                "build",
+                "main.luau",
+                "--include",
+                "runtime/**",
+                if compressed {
+                    "--compress"
+                } else {
+                    "--no-compress"
+                },
+                if shared { "--shared" } else { "--standalone" },
+                "-o",
+            ])
+            .arg(&p.app)
+            .output()
+            .unwrap(),
+    );
     p.remove_sources();
     #[cfg(windows)]
     junction::create(&p.root, p.work.join("link")).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&p.root, p.work.join("link")).unwrap();
-    success(p.run(&[&format!("{:x}", Sha256::digest(&data))]));
+    success(p.run(&[
+        &format!("{:x}", Sha256::digest(&data)),
+        if compressed { "compressed" } else { "raw" },
+    ]));
+    assert_eq!(fs::metadata(p.work.join("empty.bin")).unwrap().len(), 0);
     assert!(fs::read(p.work.join("out.bin")).unwrap() == data);
     assert!(!p.root.join("leak.bin").exists());
-    assert_eq!(fs::read_dir(&p.work).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&p.work).unwrap().count(), 3);
 }
 
 #[cfg(windows)]
@@ -366,6 +452,12 @@ fn errors_and_bad_inputs() {
         p.build(&["app.luau", "--shared", "--standalone"]),
         "conflicting",
     );
+    for args in [
+        vec!["app.luau", "--no-bundle-runtime"],
+        vec!["app.luau", "--no-bundle-runtime", "--standalone"],
+    ] {
+        fails(p.build(&args), "requires --shared");
+    }
     p.write("bad.lua", "unfinished = ");
     fails(p.build(&["app.luau"]), "bad.lua");
     fs::remove_file(p.src.join("bad.lua")).unwrap();
@@ -463,26 +555,8 @@ fn shared_runtime_compatibility() {
     check_windows(&fs::read(&p.app).unwrap(), 3, "asInvoker");
     #[cfg(windows)]
     {
-        use winreg::{RegKey, enums::*};
-        let missing = p.work.join("luauxtx.dll");
-        let path = format!(r"Software\XTX-discovery-{}", Uuid::new_v4());
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (key, _) = hkcu
-            .create_subkey_with_flags(&path, KEY_WRITE | KEY_WOW64_64KEY)
-            .unwrap();
-        key.set_value("InstallPath", &"..").unwrap();
-        let bad = discovery::load_from(&missing, &path, false);
-        key.set_value("InstallPath", &lib.parent().unwrap().as_os_str())
-            .unwrap();
-        let user = discovery::load_from(&missing, &path, false);
-        let elevated = discovery::load_from(&missing, &path, true);
-        drop(key);
-        hkcu.delete_subkey_with_flags(path, KEY_WOW64_64KEY)
-            .unwrap();
-        assert!(bad.unwrap_err().contains("absolute local drive"));
-        assert!(user.is_ok(), "{user:?}");
-        assert!(!elevated.unwrap_err().contains("HKCU"));
-        drop(user);
+        assert!(!discovery::graphical(&p.app));
+        redistributable::check(&p, &lib);
         let remote = p.work.join("registered.exe");
         success(
             Command::new(&cli)
@@ -500,28 +574,108 @@ fn shared_runtime_compatibility() {
                 .output()
                 .unwrap(),
         );
+        assert!(discovery::graphical(&remote));
         check_windows(&fs::read(remote).unwrap(), 2, "asInvoker");
-        assert!(!missing.exists());
+        assert!(!p.work.join("luauxtx.dll").exists());
     }
     assert!(fs::metadata(&p.app).unwrap().len() < fs::metadata(&lib).unwrap().len());
     p.remove_sources();
+    #[cfg(windows)]
+    if winhost::elevated().unwrap() {
+        // The test build is under a user-writable temporary directory.
+        // The isolated test above exercises trusted and rejected candidates.
+        return;
+    }
     assert_eq!(success(p.run(&["works"])), "shared works\n");
     fs::remove_file(&lib).unwrap();
-    fails(p.run(&[]), "cannot load shared runtime");
-    let fixture = p.root.join("old.rs");
-    fs::write(
-        &fixture,
-        r#"#[unsafe(no_mangle)] pub extern "C" fn luauxtx_abi_version()->u32 { 99 }"#,
-    )
-    .unwrap();
-    success(
-        Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("--crate-type=cdylib")
-            .arg(&fixture)
-            .arg("-o")
-            .arg(&lib)
+    #[cfg(windows)]
+    {
+        // A valid DLL in CWD and PATH must not be considered. Do not
+        // accidentally run a developer's installed runtime on this path.
+        use winreg::{RegKey, enums::*};
+        let key = discovery::registration(launcher::architecture());
+        if [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].iter().all(|&root| {
+            RegKey::predef(root)
+                .open_subkey_with_flags(&key, KEY_QUERY_VALUE | KEY_WOW64_64KEY)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        }) {
+            fs::copy(p.root.join("luauxtx.dll"), p.work.join("luauxtx.dll")).unwrap();
+            fails(
+                p.command().env("PATH", &p.work).output().unwrap(),
+                "LuauXTX Runtime Required",
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fails(p.run(&[]), "cannot load shared runtime");
+        let fixture = p.root.join("old.rs");
+        fs::write(
+            &fixture,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn luauxtx_abi_version()->u32 { 99 }"#,
+        )
+        .unwrap();
+        success(
+            Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .arg("--crate-type=cdylib")
+                .arg(&fixture)
+                .arg("-o")
+                .arg(&lib)
+                .output()
+                .unwrap(),
+        );
+        fails(p.run(&[]), "incompatible shared runtime ABI 99");
+    }
+}
+
+#[test]
+fn redistributable_artifacts() {
+    use sha2::{Digest, Sha256};
+    let p = Project::new();
+    let (cli, name) = common::stage_runtime(&p.root);
+    let dir = p.root.join("payload");
+    let export = || {
+        Command::new(&cli)
+            .current_dir(&p.work)
+            .args(["build-runtime", "--output"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    fails(
+        Command::new(&cli)
+            .args(["build-runtime", "-o"])
             .output()
             .unwrap(),
+        "missing directory",
     );
-    fails(p.run(&[]), "incompatible shared runtime ABI 99");
+    success(export());
+    success(export());
+    let dll = dir.join(&name);
+    let file = dir.join("runtime.json");
+    let bytes = fs::read(&dll).unwrap();
+    assert_eq!(
+        Sha256::digest(&bytes),
+        Sha256::digest(fs::read(p.root.join(&name)).unwrap())
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    use luauxtx::package::launcher as versions;
+    assert_eq!(meta["filename"], name);
+    assert_eq!(meta["size"], fs::metadata(&dll).unwrap().len());
+    assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(meta["architecture"], versions::architecture());
+    assert_eq!(meta["abiVersion"], versions::ABI_VERSION);
+    assert_eq!(meta["bundleVersion"], versions::BUNDLE_VERSION);
+    assert_eq!(meta["bytecodeVersion"], versions::BYTECODE[0]);
+    assert_eq!(meta["bytecodeTypeVersion"], versions::BYTECODE[1]);
+    assert_eq!(meta["platform"], env::consts::OS);
+    assert_eq!(meta["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+    fs::remove_file(&dll).unwrap();
+    fs::write(&file, "unrelated").unwrap();
+    fails(export(), "already exists");
+    assert!(!dll.exists());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "unrelated");
+    fs::write(&dll, b"broken").unwrap();
+    fails(export(), "already exists");
+    assert_eq!(fs::read(&dll).unwrap(), b"broken");
 }

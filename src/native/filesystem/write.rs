@@ -71,13 +71,21 @@ pub(super) fn write(path: &Path, data: &[u8], overwrite: bool, atomic: bool) -> 
         }
         return fs::File::create_new(path)?.write_all(data);
     }
+    atomic_write(path, overwrite, |file| file.write_all(data))
+}
+
+pub(super) fn atomic_write(
+    path: &Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     // Never clean up a name that we failed to reserve.
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected file path"))?;
     let temp = parent.join(format!(".luauxtx-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = fs::File::create_new(&temp)?;
-    let written = file.write_all(data);
+    let written = write(&mut file);
     drop(file);
     let result = written.and_then(|()| rename_path(&temp, path, overwrite));
     if result.is_err() {

@@ -43,6 +43,7 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 const USAGE: &str = "Usage: luauxtx [run] [options] <script.luau> [-- <script arguments...>]
        luauxtx run <script.luau> [--native | --native-all | --no-native] [-- <args...>]
        luauxtx build [entrypoint] [-o executable] [--standalone | --shared] [--help]
+       luauxtx build-runtime --output directory
 
   --native      Respect --!native and @native directives (default)
   --native-all  Attempt native compilation of all eligible functions
@@ -102,6 +103,9 @@ pub fn cli_main() {
 }
 
 fn run() -> AppResult<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("build-runtime")) {
+        return crate::package::build_runtime().map_err(Into::into);
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("build")) {
         return crate::package::build().map_err(Into::into);
     }
@@ -278,7 +282,7 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     if let Some(info) = globals.get::<Table>("process")?.get::<Option<Table>>("bundle")? {
         let assets = standard_table(lua, "assets", entry_directory, loader.clone())?;
         info.set_readonly(false);
-        for name in ["exists", "extract"] { info.set(name, assets.get::<Function>(name)?)?; }
+        for name in ["exists", "extract", "stat", "size", "hash", "readRange", "isBundled"] { info.set(name, assets.get::<Function>(name)?)?; }
         info.set_readonly(true);
     }
     let task = standard_table(lua, "async/task", entry_directory, loader.clone())?;

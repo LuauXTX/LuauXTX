@@ -9,6 +9,13 @@ extern "C" {
 typedef struct LuauXtxRuntime LuauXtxRuntime;
 
 uint32_t luauxtx_abi_version(void);
+/* Additive v1 queries. Strings are borrowed for the library lifetime.
+   Older v1 builds only provided the ABI query and the original host API. */
+const char *luauxtx_runtime_version(void);
+const char *luauxtx_luau_version(void);
+uint32_t luauxtx_bundle_version(void);
+uint32_t luauxtx_bytecode_version(void);
+uint32_t luauxtx_bytecode_type_version(void);
 LuauXtxRuntime *luauxtx_init(void);
 /* Only pass trusted bundle bytes produced by the matching compiler.
    Load and execute return zero for success. Input storage is borrowed. */

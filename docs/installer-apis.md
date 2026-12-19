@@ -110,32 +110,78 @@ remain available.
 
 ## Assets and extraction
 
+Generate the example assets with `luauxtx build-runtime --output runtime`
+in the project root before building the standalone application.
+
 ```toml
 [build]
 entrypoint = "src/main.luau"
-include = ["runtime/luauxtx.dll", "runtime/sha256.txt"]
+include = ["runtime/luauxtx.dll", "runtime/runtime.json"]
 ```
 
 ```luau
 local assets = require("@luauxtx/assets")
+local json = require("@xtx/serde/json")
 local path = require("@xtx/system/path")
 local system = require("@xtx/system/os")
+if not assets.isBundled() then
+    print("Development mode")
+    return
+end
+local metadata = json.decode(assets.read("runtime/runtime.json"))
+local info = assets.stat("runtime/luauxtx.dll")
+assert(info.size == metadata.size)
+assert(metadata.platform == system.platform() and metadata.architecture == system.arch())
+assert(metadata.abiVersion == 1 and metadata.filename == "luauxtx.dll")
+assert(type(metadata.sha256) == "string" and #metadata.sha256 == 64)
 local output = path.join(system.knownFolder("LocalAppData"), "Example")
 fs.mkdir(output, true):await()
-local digest = assets.read("runtime/sha256.txt"):match("^%x+")
-assert(digest and #digest == 64)
 assets.extract("runtime/luauxtx.dll", path.join(output, "luauxtx.dll"), {
-    sha256 = digest,
+    sha256 = metadata.sha256,
+    onProgress = function(written, total)
+        local percent = if total == 0 then 100 else written / total * 100
+        print(string.format("%.1f%%", percent))
+    end,
 }):await()
 ```
 
-`exists`, `list`, `read` and `extract` are available on both the assets module
-and `process.bundle`. The latter exists only in packaged apps. In script mode
-the module has an empty inventory. Use exact project-relative asset names,
-with forward slashes. Modules are never assets. `read` returns a binary string.
-`extract` passes a borrowed slice of the in-memory bundle to the filesystem
-worker. Compressed bundles are decoded once at launch. No Luau copy of a large
-asset or extraction of unrelated files is needed.
+The same functions are available through `@xtx/assets`, `@luauxtx/assets`
+and a packaged application's `process.bundle`. Use exact project-relative
+asset names with forward slashes. Script modules are excluded.
+
+| Function | Result |
+| --- | --- |
+| `isBundled()` | True in standalone and shared applications, including bundles without assets. False when running a script. |
+| `exists(path)`, `list()` | Check membership or return sorted names. Script mode has an empty inventory. |
+| `stat(path)` | Index metadata with `path`, logical byte count `size`, stored byte count `storedSize` and boolean `compressed`. |
+| `size(path)` | Logical size in bytes without creating a metadata table. |
+| `read(path)` | Entire uncompressed asset as a binary Luau string. |
+| `readRange(path, offset, length)` | Exactly `length` bytes starting at zero-based `offset`. Both must be finite nonnegative integers. A zero-length read at EOF is valid. |
+| `hash(path, algorithm)` | Lowercase hexadecimal digest of the uncompressed bytes. Use `"sha224"`, `"sha256"`, `"sha384"` or `"sha512"`. |
+| `extract(path, outputPath, options?)` | Promise that resolves after a successful atomic rename and progress delivery. |
+
+The queries are synchronous. Missing assets raise `ENOENT`. Invalid ranges
+and algorithms raise `EINVAL`. For example, inspect a Windows executable
+header with `assets.readRange("runtime/luauxtx.dll", 0, 2) == "MZ"`.
+Use `assets.hash("runtime/luauxtx.dll", "sha256")` for a separate checksum.
+For UI applications prefer supplying `sha256` during extraction to keep
+the checksum work off the VM thread.
+
+The launcher reads and checksums the stored payload at startup. Metadata
+queries use only the index. Raw ranges borrow the requested bytes before
+creating the result string. New compressed builds inflate only intersecting
+256 KiB blocks. Repeated reads can decode the same block again. Empty files
+use zero stored bytes. Legacy whole-stream zlib bundles are decompressed at
+startup and report `compressed = true` and `storedSize = nil`, since their
+individual compressed sizes cannot be recovered.
+
+Extraction streams chunks through a filesystem worker. The optional
+`onProgress(bytesWritten, totalBytes)` observer runs on the Luau executor.
+Intermediate updates can be coalesced. The final pair is delivered after
+publication, including `(0, 0)` for an empty asset. The Promise waits for
+the callback to finish. Keep it short and avoid awaiting the same Promise.
+An observer error is logged and stops further notifications. It does not
+cancel the transfer. Handle extraction failures through the Promise.
 
 Supply the complete destination filename with an existing parent. Both absolute
 and working-directory-relative paths are supported. Parent traversal, symbolic
@@ -144,7 +190,7 @@ links and Windows reparse points are refused. Use a trusted directory. As with
 between checks and a write is outside this protection. Bytes are written to
 a unique temporary sibling and renamed atomically. Existing files reject with
 `EEXIST` unless `overwrite = true`. Optional `sha256` checks 64 hexadecimal
-digits before writing. A mismatch rejects with `EINVAL` and leaves the target
+digits while streaming to the temporary file, before publication. A mismatch rejects with `EINVAL` and leaves the target
 intact. The Promise rejects with a structured error like the filesystem API.
 A digest shipped with an executable cannot authenticate its publisher.
 
@@ -177,27 +223,12 @@ components in 0–65535. Missing components are padded with zero in the fixed
 version record. Apply any code signature after building. Resource updates
 require a Windows build host.
 
-By default `--shared` still stages a library next to the app. To distribute
-only the launcher with a separately installed DLL, use
-`--shared --installed-runtime` or set `mode = "shared"` and
-`installed_runtime = true` under `[build]`. Use a fresh output directory.
-The option leaves any pre-existing local DLL in place.
+For a shared Windows application use `--shared --no-bundle-runtime` to omit
+the adjacent DLL. The original `--installed-runtime` alias and the manifest
+pair `mode = "shared"`, `installed_runtime = true` still work.
 
-Windows launchers try the following locations in order.
-
-1. `luauxtx.dll` in the executable's own directory.
-2. `HKCU\Software\LuauXTX\Runtime\v1\x64` in the 64-bit view, only for a
-   confirmed unelevated process.
-3. `HKLM\Software\LuauXTX\Runtime\v1\x64` in the 64-bit view.
-
-Use `arm64` or `x86` in place of `x64` for those binaries. The `v1` segment
-identifies the C ABI, independently of the runtime release. Each key holds
-`InstallPath` as a string containing the absolute local directory, for
-example `C:\Program Files\LuauXTX\Runtime\v1`. The launcher appends
-`luauxtx.dll`, checks the PE machine type and registered runtime marker,
-and checks the ABI export before using the runtime. It restricts dependency
-lookup to the DLL directory and System32 using
-[LoadLibraryExW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw).
-Failing candidates are reported if none works. Keep the executable directory,
-machine registry key and machine runtime directory protected from untrusted
-writes, especially when elevating. Compatibility markers are not signatures.
+See [Windows runtime discovery](packaging.md#windows-runtime-discovery)
+for the 64-bit HKCU and HKLM registry layout, the four registration values
+and elevated launch restrictions. [Building a redistributable](packaging.md#building-a-redistributable)
+covers `build-runtime`, known folders, checksum verification and embedding
+the runtime assets in a standalone installer.
