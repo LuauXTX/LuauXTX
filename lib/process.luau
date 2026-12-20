@@ -1,6 +1,20 @@
 local native = ...
 assert(native.process, "@luauxtx/process requires native process bindings")
 local Promise = require("@xtx/async/promise")
+function native.process.inspectRuntime(path)
+    return Promise.new(function(resolve, reject)
+        native.inspect_runtime(path, function(size, sha256, version, reason, isPE, abiVersion)
+            resolve({
+                size = size, sha256 = sha256, version = version, compatible = reason == nil,
+                reason = reason, isPE = isPE, abiVersion = abiVersion,
+            })
+        end, function(code, osCode, message)
+            reject(setmetatable({operation = "inspectRuntime", path = path, code = code, osCode = osCode, message = message},
+                {__tostring = function(e) return "process.inspectRuntime failed: " .. e.message end}))
+        end)
+    end)
+end
+
 function native.process.elevate(options)
     return Promise.new(function(resolve, reject)
         local function fail(code, osCode, message)

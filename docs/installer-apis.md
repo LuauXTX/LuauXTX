@@ -232,3 +232,7 @@ for the 64-bit HKCU and HKLM registry layout, the four registration values
 and elevated launch restrictions. [Building a redistributable](packaging.md#building-a-redistributable)
 covers `build-runtime`, known folders, checksum verification and embedding
 the runtime assets in a standalone installer.
+
+## Inspect a runtime DLL on Windows
+
+`local info = process.inspectRuntime(path):await()` reads a regular file on a worker thread without loading or executing it. It returns the byte count `size`, lowercase `sha256`, and the shared launcher's compatibility verdict `compatible`. The `isPE` flag distinguishes a parseable Windows image from invalid data. A compatible DLL includes `abiVersion` and can include a release `version`. Malformed and incompatible images include a diagnostic `reason`. Missing, inaccessible or unsafe paths reject the promise. Compare the digest against a trusted release manifest before installation. Compatibility alone does not authenticate a publisher.

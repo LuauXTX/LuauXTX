@@ -293,6 +293,13 @@ pub(super) fn install(lua: &Lua, native: &Table, process: &Table) -> Result<()> 
         })?,
     )?;
     native.set(
+        "inspect_runtime",
+        lua.create_function(|_, (path, ok, err): (String, Function, Function)| {
+            let absolute = std::path::absolute(path);
+            filesystem::run(ok, err, move || inspect_runtime(&absolute?))
+        })?,
+    )?;
+    native.set(
         "elevate",
         lua.create_function(
             |_, (_exe, _args, _wait, ok, err): (String, Vec<String>, bool, Function, Function)| {
@@ -309,6 +316,64 @@ pub(super) fn install(lua: &Lua, native: &Table, process: &Table) -> Result<()> 
             },
         )?,
     )
+}
+
+// Inspect data only. Never load an unverified installation into the host.
+type Inspection = (
+    u64,
+    String,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<u32>,
+);
+
+fn inspect_runtime(_path: &Path) -> io::Result<Inspection> {
+    #[cfg(not(windows))]
+    {
+        Err(unsupported())
+    }
+    #[cfg(windows)]
+    {
+        use crate::package::launcher;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || meta.len() > launcher::LIMIT as u64
+        {
+            return Err(invalid("expected a regular runtime file up to 256 MiB"));
+        }
+        let mut hash = Sha256::new();
+        let size = io::copy(&mut file, &mut hash)?;
+        let digest = format!("{:x}", hash.finalize());
+        let cache = object::read::ReadCache::new(file);
+        match launcher::inspection::inspect(&cache) {
+            Ok(version) => Ok((
+                size,
+                digest,
+                version,
+                None,
+                true,
+                Some(launcher::ABI_VERSION),
+            )),
+            Err(reason) => {
+                // Distinguish an unrelated or foreign PE from a truncated installation.
+                use object::read::pe::{PeFile32, PeFile64};
+                let pe = PeFile32::parse(&cache).is_ok() || PeFile64::parse(&cache).is_ok();
+                Ok((size, digest, None, Some(reason), pe, None))
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

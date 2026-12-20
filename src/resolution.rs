@@ -57,6 +57,16 @@ fn canonical_file(path: &Path) -> ResolveResult {
 }
 
 pub(crate) fn package_name(name: &str) -> bool {
+    if let Some((alias, package)) = name.split_once(':') {
+        return !alias.contains('/')
+            && !package.contains(':')
+            && !matches!(
+                alias,
+                "git" | "path" | "file" | "http" | "https" | "default"
+            )
+            && package_name(alias)
+            && package_name(package);
+    }
     let parts: Vec<_> = name.split('/').collect();
     name.len() <= 120
         && (1..=2).contains(&parts.len())

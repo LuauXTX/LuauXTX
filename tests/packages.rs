@@ -314,6 +314,10 @@ fn missing_names_are_clear_and_never_load_an_unmapped_local_file() {
     fs::write(p.project.join("missing.luau"), "error('must not run')").unwrap();
     p.failure("require('missing')", "package \"missing\" is not installed");
     for name in [
+        "git:foo",
+        "path:foo",
+        "reg:other:pkg",
+        "reg:../pkg",
         "@scope/pkg",
         "foo/bar/baz",
         "scope/../outside",

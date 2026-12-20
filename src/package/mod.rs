@@ -192,7 +192,10 @@ impl Bundle {
         legacy: bool,
     ) -> Result<Option<PathBuf>> {
         let spec = request.replace('\\', "/");
-        if spec.contains([':', '\0']) || spec.starts_with('/') {
+        if spec.contains('\0')
+            || spec.starts_with('/')
+            || (spec.contains(':') && (legacy || !resolution::package_name(request)))
+        {
             return Err(format!("absolute or invalid bundled import {request:?}"));
         }
         if legacy || spec.starts_with("./") || spec.starts_with("../") {

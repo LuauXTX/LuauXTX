@@ -347,6 +347,7 @@ version = "1.2.3"
 entry = "src/main.luau"
 [dependencies]
 alias = "*"
+"vendor:scope/pkg" = "*"
 [build]
 mode = "shared"
 include = ["assets/**","local/plugin.luau"]
@@ -371,6 +372,7 @@ local plugins={one="./sub",two="../local/plugin"}
 local lazy=require(plugins[...])
 assert(lazy==require("./sub/init") and lazy()==123)
 assert(require(plugins.two) == 10)
+assert(require("vendor:scope/pkg")==require("alias"))
 assert(require("alias")==require("scope/pkg") and require("alias")()==77)
 assert(require("dep")==42)
 assert(require("system/fs")==false and require("system/fs")==false and visits==1)
@@ -393,7 +395,7 @@ print("ok")"#);
     p.write("ignored.lua", "broken !!!!");
     p.write("assets/private/token", "hidden");
     fs::write(p.src.join("assets/item.bin"), [0, 255, b'X']).unwrap();
-    p.write("packages/.xtpkg-imports.json",r#"{"alias":{"path":"./scope/pkg","entry":"src/main.luau"},"scope/pkg":{"path":"scope/pkg","entry":"src/main.luau"},"dep":{"path":"dep","entry":"init.lua"}}"#);
+    p.write("packages/.xtpkg-imports.json",r#"{"vendor:scope/pkg":{"path":"./scope/pkg","entry":"src/main.luau"},"alias":{"path":"./scope/pkg","entry":"src/main.luau"},"scope/pkg":{"path":"scope/pkg","entry":"src/main.luau"},"dep":{"path":"dep","entry":"init.lua"}}"#);
     p.write(
         "packages/scope/pkg/src/main.luau",
         "return function() return require('dep') end",
@@ -670,6 +672,32 @@ fn redistributable_artifacts() {
     assert_eq!(meta["bytecodeTypeVersion"], versions::BYTECODE[1]);
     assert_eq!(meta["platform"], env::consts::OS);
     assert_eq!(meta["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+    #[cfg(windows)]
+    {
+        let script = p.work.join("inspect.luau");
+        fs::write(
+            &script,
+            r#"local dll, metadata = ...
+local process = require("@xtx/process")
+local meta = require("@xtx/serde/json").decode(require("@xtx/system/fs").readSync(metadata))
+local info = process.inspectRuntime(dll):await()
+assert(info.compatible and info.version == meta.version and not info.reason)
+assert(info.isPE and info.abiVersion == meta.abiVersion)
+assert(info.size == meta.size and info.sha256 == meta.sha256)
+local bad = process.inspectRuntime(metadata):await()
+assert(not bad.isPE and not bad.abiVersion and not bad.compatible and bad.reason and bad.size > 0)
+assert(not pcall(function() process.inspectRuntime(dll .. ".missing"):await() end))"#,
+        )
+        .unwrap();
+        success(
+            Command::new(&cli)
+                .arg(script)
+                .arg(&dll)
+                .arg(&file)
+                .output()
+                .unwrap(),
+        );
+    }
     fs::remove_file(&dll).unwrap();
     fs::write(&file, "unrelated").unwrap();
     fails(export(), "already exists");

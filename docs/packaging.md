@@ -240,6 +240,14 @@ builder uses installed files and `packages/.xtpkg-imports.json` maps, including
 nested maps. It checks declared dependencies and map entries. It does not
 fetch packages or run project scripts. Keep the lockfile for repeatable builds.
 
+Registry-qualified names such as `require("tools:windows")` and
+`require("tools:author/widget")` use exact import-map keys. A colon separates
+the registry alias from a portable package name. The alias belongs to the
+importing project or package. Map paths and entrypoints must still be safe
+relative paths without colons or traversal. Keep the generated nested maps
+and forwarding modules when copying a package tree. For shared builds, ship
+a runtime with qualified-import support alongside the matching builder.
+
 All ordinary project and installed `.lua` and `.luau` files are compiled,
 including files selected dynamically at runtime. An unused script with a syntax
 error therefore fails the build. Exclude unused trees explicitly.
