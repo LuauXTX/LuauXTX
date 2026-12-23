@@ -294,12 +294,18 @@ impl Bundle {
             "off" => Mode::Disabled,
             _ => return Err("invalid bundle JIT setting".into()),
         };
-        let ffi = args.first().is_some_and(|a| a == "--luauxtx-allow-ffi");
-        if ffi || args.first().is_some_and(|a| a == "--luauxtx-args") {
+        let (mut ffi,mut ipc)=(false,false);
+        while let Some(first)=args.first(){
+            match first.as_str(){
+                "--luauxtx-allow-ffi" if !ffi=>ffi=true,
+                "--luauxtx-allow-ipc" if !ipc=>ipc=true,
+                "--luauxtx-args"=>{args.remove(0);break},
+                _=>break,
+            }
             args.remove(0);
         }
         let entry = PathBuf::from(&self.index.entry);
-        crate::native::execute_app(&entry, &args, ffi, mode, Some(self)).map_err(|e| e.to_string())
+        crate::native::execute_app(&entry, &args, ffi, ipc, mode, Some(self)).map_err(|e| e.to_string())
     }
 }
 

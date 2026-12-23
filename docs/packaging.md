@@ -472,3 +472,32 @@ original ABI v1 DLLs by their exported v1 target and revision record and
 complete original host API. These DLLs validate the bundle during load.
 Modern DLLs also expose the read-only compatibility record
 `luauxtx_runtime_info_v1` for inspection before code execution.
+
+
+## Streaming assets and workers
+
+Apps using the [0.4 APIs](desktop.md) need a 0.4-capable runtime. ABI 1
+alone does not identify the standard library version. Ship the matching
+DLL or check the installed redistributable version in your installer.
+
+```luau
+local assets = require("@xtx/assets")
+local source = assets.reader("assets/video.mp4")
+for bytes in source:chunks() do
+    print(#bytes)
+end
+```
+
+`assets.reader(name, chunkSize?)` adapts indexed range reads to a binary
+stream. The default 256 KiB matches the compressed block size. Tiny reads
+can repeatedly decode the same block. Each range decodes synchronously on
+the calling VM. For verified atomic disk output use the existing
+`assets.extract` with `sha256` and optional `onProgress`. A partial
+read alone cannot verify an entire asset.
+
+Include worker modules in the application project and resolve them from
+the entry script's directory. Workers use the same embedded bundle with
+independent module caches. To opt in to local pipes or sockets, launch
+the app with `--luauxtx-allow-ipc` before application arguments. FFI
+requires a separate `--luauxtx-allow-ffi` flag. Use `--luauxtx-args`
+to pass literal application arguments that would otherwise be flags.

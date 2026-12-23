@@ -77,4 +77,14 @@ function assets.extract(name, outputPath, options)
             if options then options.sha256 else nil, if options then options.onProgress else nil, resolve, fail)
     end)
 end
+function assets.reader(name, chunkSize)
+    local stream = require("@xtx/stream")
+    local length, offset = size("reader",name), 0
+    return stream.readable(function(n)
+        if offset == length then return nil end
+        local bytes = assets.readRange(name, offset, math.min(length-offset,n))
+        offset += #bytes
+        return bytes
+    end, nil, chunkSize or 262144)
+end
 return assets

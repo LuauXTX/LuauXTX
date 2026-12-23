@@ -40,4 +40,14 @@ function native.process.elevate(options)
         end, fail)
     end)
 end
+function native.process.start(command, args, options)
+    local stream = require("@xtx/stream")
+    local handle, pid, input, output, errors = native.interactive(command, args, options)
+    local child = {pid=pid, stdin=stream.writer(input), stdout=stream.reader(output), stderr=stream.reader(errors)}
+    function child:wait() return Promise.run(handle.wait, handle) end
+    function child:terminate() handle:terminate() return self:wait() end
+    child.cancel = child.terminate
+    function child:onExit(callback) return self:wait():andThen(callback) end
+    return child
+end
 return native.process

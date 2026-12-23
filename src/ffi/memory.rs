@@ -19,6 +19,7 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 struct Memory {
     // Round up for alignment, but only expose the requested byte range.
     words: Option<Vec<u128>>,
+    padding: usize,
     size: usize,
 }
 
@@ -27,18 +28,29 @@ fn index(value: &Value) -> Result<usize> {
 }
 
 impl Memory {
-    fn alloc(_: &Lua, size: Value) -> Result<Self> {
+    fn alloc(_: &Lua, (size, alignment): (Value, Option<Value>)) -> Result<Self> {
+        let alignment = alignment
+            .as_ref()
+            .map(index)
+            .transpose()?
+            .unwrap_or(align_of::<u128>());
+        if !alignment.is_power_of_two() || alignment > 65536 {
+            return Err(Error::runtime(
+                "FFI alignment must be a power of two up to 65536",
+            ));
+        }
         let size = index(&size)?;
         if !(1..=MAX_BYTES).contains(&size) {
             return Err(Error::runtime(
                 "FFI allocation must be between 1 byte and 64 MiB",
             ));
         }
-        let len = size.div_ceil(size_of::<u128>());
-        let mut words = Vec::new();
+        let len = (size + alignment - 1).div_ceil(size_of::<u128>());
+        let mut words = Vec::<u128>::new();
         words.try_reserve_exact(len).map_err(Error::external)?;
         words.resize(len, 0);
         Ok(Self {
+            padding: words.as_ptr().cast::<u8>().align_offset(alignment),
             words: Some(words),
             size,
         })
@@ -85,6 +97,7 @@ fn bounds() -> Error {
 enum Owner {
     Memory(AnyUserData),
     Text(Rc<CString>),
+    External,
     Library { _keep_alive: Rc<Library> },
 }
 
@@ -171,11 +184,14 @@ impl Pins {
             return Ok((pin.start, pin.borrow.size));
         }
         let mut borrow = handle.borrow_mut::<Memory>()?;
+        let padding = borrow.padding;
         let start = borrow
             .words
             .as_mut()
             .ok_or_else(|| Error::runtime("FFI memory already freed"))?
             .as_mut_ptr()
+            .cast::<u8>()
+            .wrapping_add(padding)
             .cast();
         let size = borrow.size;
         self.memory.push(Pin {
@@ -338,6 +354,82 @@ fn write(_: &Lua, (value, offset, data): (Value, Value, Value)) -> Result<()> {
 
 pub fn install(lua: &Lua, module: &Table) -> Result<()> {
     module.set("alloc", lua.create_function(Memory::alloc)?)?;
+    module.set(
+        "writePointer",
+        lua.create_function(
+            |lua, (slot, value, offset): (Value, Value, Option<Value>)| {
+                let mut pins = Pins::default();
+                let target = pins.resolve(&slot)?;
+                let dst = target.range(
+                    offset.as_ref().map(index).transpose()?.unwrap_or(0),
+                    size_of::<*mut c_void>(),
+                    true,
+                )?;
+                let address = pins.pointer(&value)?;
+                // Weak references avoid self/cross-allocation ownership cycles. Never
+                // reinterpret an expired managed target as an unchecked foreign address.
+                if let Owner::Memory(owner) = &target.owner {
+                    let key = format!("slot:{:p}", dst);
+                    if address.is_null() {
+                        owner.set_named_user_value(&key, Value::Nil)?;
+                    } else {
+                        let data = lua.create_table()?;
+                        data.raw_set("bytes", lua.create_string(address.addr().to_ne_bytes())?)?;
+                        data.raw_set("ref", value)?;
+                        let meta = lua.create_table()?;
+                        meta.set("__mode", "v")?;
+                        data.set_metatable(Some(meta))?;
+                        owner.set_named_user_value(&key, data)?;
+                    }
+                }
+                // SAFETY: range checked the whole slot, including packed/unaligned fields.
+                unsafe { dst.cast::<*mut c_void>().write_unaligned(address) }
+                Ok(())
+            },
+        )?,
+    )?;
+    module.set(
+        "readPointer",
+        lua.create_function(|lua, (slot, offset): (Value, Option<Value>)| {
+            let mut pins = Pins::default();
+            let source = pins.resolve(&slot)?;
+            let src = source.range(
+                offset.as_ref().map(index).transpose()?.unwrap_or(0),
+                size_of::<*mut c_void>(),
+                false,
+            )?;
+            let address = unsafe { src.cast::<*mut c_void>().read_unaligned() };
+            if address.is_null() {
+                return Ok(None);
+            }
+            if let Owner::Memory(owner) = &source.owner
+                && let Some(data) =
+                    owner.named_user_value::<Option<Table>>(&format!("slot:{:p}", src))?
+                && *data.raw_get::<mlua::LuaString>("bytes")?.as_bytes()
+                    == address.addr().to_ne_bytes()
+            {
+                let v = data.raw_get::<Value>("ref")?;
+                if v.is_nil() {
+                    return Err(Error::runtime("expired pointer slot target"));
+                }
+                let p = pins.resolve(&v)?;
+                if p.address != address {
+                    return Err(Error::runtime("invalid pointer slot target"));
+                }
+                return Ok(Some(lua.create_userdata(p)?));
+            }
+            pins.inputs.push(source);
+            let p = if let Some(p) = pins.input(address)? {
+                Pointer {
+                    address,
+                    ..p.clone()
+                }
+            } else {
+                Pointer::new(address, Owner::External, None)?
+            };
+            Ok(Some(lua.create_userdata(p)?))
+        })?,
+    )?;
     module.set("read", lua.create_function(read)?)?;
     module.set("write", lua.create_function(write)?)?;
     module.set(

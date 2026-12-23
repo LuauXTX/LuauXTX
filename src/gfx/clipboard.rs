@@ -27,6 +27,77 @@ impl TextClipboard {
 
 pub(super) fn install(lua: &Lua, gfx: &Table) -> Result<()> {
     let clipboard = Rc::new(TextClipboard::default());
+    let images = clipboard.clone();
+    gfx.set(
+        "getClipboardImage",
+        lua.create_function(move |lua, ()| {
+            let image = images.with("clipboard.readImage", |c| match c.get_image() {
+                Ok(i) => Ok(Some(i)),
+                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Err(e) => Err(e),
+            })?;
+            let Some(image) = image else { return Ok(None) };
+            let t = lua.create_table()?;
+            t.set("width", image.width)?;
+            t.set("height", image.height)?;
+            t.set("data", lua.create_buffer(&image.bytes)?)?;
+            Ok(Some(t))
+        })?,
+    )?;
+    let images = clipboard.clone();
+    gfx.set(
+        "setClipboardImage",
+        lua.create_function(move |_, image: Table| {
+            let width = image.get::<usize>("width")?;
+            let height = image.get::<usize>("height")?;
+            let bytes = image.get::<mlua::Buffer>("data")?;
+            if width == 0
+                || height == 0
+                || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(bytes.len())
+            {
+                return Err(Error::runtime(
+                    "expected a nonempty width * height * 4 RGBA buffer",
+                ));
+            }
+            images.with("clipboard.writeImage", |c| {
+                c.set_image(arboard::ImageData {
+                    width,
+                    height,
+                    bytes: bytes.to_vec().into(),
+                })
+            })
+        })?,
+    )?;
+    let files = clipboard.clone();
+    gfx.set(
+        "getClipboardFiles",
+        lua.create_function(move |_, ()| {
+            files.with("clipboard.readFiles", |c| match c.get().file_list() {
+                Ok(paths) => Ok(Some(
+                    paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                )),
+                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Err(e) => Err(e),
+            })
+        })?,
+    )?;
+    let files = clipboard.clone();
+    gfx.set(
+        "setClipboardFiles",
+        lua.create_function(move |_, paths: Vec<String>| {
+            if paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|p| p.contains('\0') || !std::path::Path::new(p).is_absolute())
+            {
+                return Err(Error::runtime("expected absolute file paths"));
+            }
+            files.with("clipboard.writeFiles", |c| c.set().file_list(&paths))
+        })?,
+    )?;
     let reader = clipboard.clone();
     gfx.set(
         "getClipboardText",

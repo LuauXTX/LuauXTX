@@ -131,6 +131,12 @@ assert(b.hash(file,"sha256")==hash and #assets.hash(file,"sha512")==128)
 assert(assets.readRange(file,262142,4)=="\xfe\xff\0\1")
 assert(b.readRange(file,info.size-2,2)=="\xfe\xff")
 assert(assets.readRange(file,0,0)=="" and assets.readRange(file,info.size,0)=="")
+local streamed = 0
+for bytes in assets.reader(file, 100003):chunks() do
+    assert(#bytes <= 100003 and bytes==assets.readRange(file,streamed,#bytes))
+    streamed += #bytes
+end
+assert(streamed==info.size and b.reader(empty):read():await()==nil)
 assert(assets.size(empty)==0 and assets.stat(empty).storedSize==0 and assets.readRange(empty,0,0)=="")
 assert(assets.hash(empty,"sha256")=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
 local function invalid(code,f,...)

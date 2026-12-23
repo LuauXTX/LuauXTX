@@ -3,6 +3,15 @@
 LuauXTX is an early Node-style runtime for trusted Luau scripts. Rust hosts the
 official Luau VM; Tokio provides its event loop and asynchronous system APIs.
 
+## Desktop and CLI applications
+
+The [0.4 API guide](docs/desktop.md) covers parallel workers, file watching,
+module reload, terminal input, binary streams, interactive subprocesses, local IPC,
+HTTP, compression, SQLite, XML and diagnostics. Try the
+[runnable examples](examples/desktop) or run the integration tests with
+`cargo test --locked -p luauxtx --test desktop`. Use `--allow-ipc` before
+the script for local IPC. FFI still needs its own `--allow-ffi` grant.
+
 ## Standard library
 
 Public runtime APIs are implemented in Luau under [`lib/`](lib/) and bundled

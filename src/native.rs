@@ -30,6 +30,18 @@ use crate::package::Bundle;
 use crate::resolution::{resolve_file, resolve_module};
 
 mod filesystem;
+mod modules;
+mod files;
+mod terminal;
+mod pipes;
+mod ipc;
+mod desktop;
+mod client;
+mod compression;
+mod sqlite;
+mod diagnostics;
+mod xml;
+mod workers;
 mod installer;
 #[cfg(windows)]
 mod registry;
@@ -48,6 +60,7 @@ const USAGE: &str = "Usage: luauxtx [run] [options] <script.luau> [-- <script ar
   --native      Respect --!native and @native directives (default)
   --native-all  Attempt native compilation of all eligible functions
   --no-native   Disable native compilation
+  --allow-ipc   Enable local IPC (before the script only)
   --allow-ffi   Enable native libraries (before the script only)
 
 Unsupported CPUs use the interpreter. Native libraries bypass the Luau sandbox
@@ -57,6 +70,8 @@ and may crash the runtime.";
 struct ModuleLoader {
     bundle: Option<Arc<Bundle>>,
     native: Table,
+    graph: modules::Graph,
+    owner: Option<(String,u64)>,
     file_cache: Table,
     file_loaded: Table,
     file_loading: Table,
@@ -112,6 +127,7 @@ fn run() -> AppResult<()> {
     let mut script = None;
     let mut script_arguments = Vec::new();
     let mut allow_ffi = false;
+    let mut allow_ipc = false;
     let mut run_command = false;
     let mut mode = None;
     let mut passthrough = false;
@@ -130,6 +146,7 @@ fn run() -> AppResult<()> {
                     println!("{USAGE}");
                     return Ok(());
                 }
+                Some("--allow-ipc") if script.is_none() => {allow_ipc=true;continue;}
                 Some("--allow-ffi") if script.is_none() => {
                     allow_ffi = true;
                     continue;
@@ -153,7 +170,7 @@ fn run() -> AppResult<()> {
         }
     }
     let Some(script) = script else {
-        if allow_ffi || run_command || mode.is_some() {
+        if allow_ipc || allow_ffi || run_command || mode.is_some() {
             return Err(USAGE.into());
         }
         println!("{USAGE}");
@@ -163,18 +180,19 @@ fn run() -> AppResult<()> {
         eprintln!("luauxtx: native compilation unavailable, using the interpreter");
     }
 
-    execute_app(&script, &script_arguments, allow_ffi, mode.unwrap_or(Mode::Directives), None)
+    execute_app(&script, &script_arguments, allow_ffi, allow_ipc, mode.unwrap_or(Mode::Directives), None)
 }
 
-pub(crate) fn execute_app(script: &Path, script_arguments: &[String], allow_ffi: bool, mode: Mode, bundle: Option<Arc<Bundle>>) -> AppResult<()> {
+pub(crate) fn execute_app(script: &Path, script_arguments: &[String], allow_ffi: bool, allow_ipc: bool, mode: Mode, bundle: Option<Arc<Bundle>>) -> AppResult<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let local = LocalSet::new();
     let lua = mode.new_vm()?;
+    lua.set_app_data(workers::Config{mode,allow_ffi,allow_ipc});
     if let Some(bundle) = bundle { lua.set_app_data(bundle); }
     install_host_apis(&lua, script, script_arguments, allow_ffi)?;
     crate::gfx::execute(&lua, &runtime, async {
         let result = local.run_until(execute_entry(&lua, script, script_arguments)).await;
-        local.await;
+        if result.is_ok() { local.await; }
         result
     }).map_err(Into::into)
 }
@@ -216,6 +234,11 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     process.set("executable", exe.to_string_lossy().as_ref())?;
     process.set("executableDir", exe.parent().unwrap_or(Path::new(".")).to_string_lossy().as_ref())?;
     process.set("readLine", lua.create_function(|_, ()| {
+        let _guard=terminal::stdin_lock()?;
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return terminal::redirected(false,true)?.flatten().map(|v|String::from_utf8(v).map_err(LuaError::external)).transpose();
+        }
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).map_err(LuaError::external)? == 0 { return Ok(None); }
         if line.ends_with('\n') { line.pop(); if line.ends_with('\r') { line.pop(); } }
@@ -265,6 +288,7 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     let loader = ModuleLoader {
         bundle,
         native,
+        graph: Default::default(), owner: None,
         file_cache: lua.create_table()?,
         file_loaded: lua.create_table()?,
         file_loading: lua.create_table()?,
@@ -272,6 +296,9 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
         standard_loading: lua.create_table()?,
     };
     let entry_directory = script.parent().unwrap_or_else(|| Path::new("."));
+    modules::install(lua,loader.clone(),entry_directory.to_owned())?;
+    diagnostics::install(lua,&loader.native)?;
+    workers::install(lua,loader.clone(),entry_directory.to_owned())?;
     globals.set(
         "require",
         create_require(lua, entry_directory.to_path_buf(), loader.clone())?,
@@ -282,7 +309,7 @@ fn install_host_apis(lua: &Lua, script: &Path, script_arguments: &[String], allo
     if let Some(info) = globals.get::<Table>("process")?.get::<Option<Table>>("bundle")? {
         let assets = standard_table(lua, "assets", entry_directory, loader.clone())?;
         info.set_readonly(false);
-        for name in ["exists", "extract", "stat", "size", "hash", "readRange", "isBundled"] { info.set(name, assets.get::<Function>(name)?)?; }
+        for name in ["exists", "extract", "stat", "size", "hash", "readRange", "reader", "isBundled"] { info.set(name, assets.get::<Function>(name)?)?; }
         info.set_readonly(true);
     }
     let task = standard_table(lua, "async/task", entry_directory, loader.clone())?;
@@ -300,6 +327,14 @@ fn create_native_api(lua: &Lua) -> LuaResult<Table> {
     native.set("gfx", crate::gfx::module(lua)?)?;
     native.set("utf16", crate::utf16::module(lua)?)?;
     filesystem::install(lua, &native)?;
+    files::install(lua,&native)?;
+    terminal::install(lua,&native)?;
+    pipes::install(lua,&native)?;
+    desktop::install(lua,&native)?;
+    client::install(lua,&native)?;
+    compression::install(lua,&native)?;
+    sqlite::install(lua,&native)?;
+    xml::install(lua,&native)?;
     // Allocate a signal only for a pending Promise with at least one waiter.
     // A watch channel also covers settlement before a waiter is first polled.
     native.set("promise_signal", lua.create_function(|lua, ()| {
@@ -355,30 +390,6 @@ fn create_native_api(lua: &Lua) -> LuaResult<Table> {
                 schedule_thread(lua, Duration::from_secs_f64(seconds), function, arguments)
             },
         )?,
-    )?;
-    native.set(
-        "http_get",
-        lua.create_function(|_, (url, resolve, reject): (String, Function, Function)| {
-            tokio::task::spawn_local(async move {
-                let response = async {
-                    let response = reqwest::get(&url)
-                        .await
-                        .map_err(|error| format!("http.fetch({url:?}) failed: {error}"))?;
-                    let status = i64::from(response.status().as_u16());
-                    let body = response.text().await.map_err(|error| {
-                        format!("http.fetch({url:?}) failed while reading body: {error}")
-                    })?;
-                    Ok::<_, String>((status, body))
-                }
-                .await;
-
-                match response {
-                    Ok((status, body)) => settle(resolve.call::<()>((status, body))),
-                    Err(error) => settle(reject.call::<()>(error)),
-                }
-            });
-            Ok(())
-        })?,
     )?;
     native.set(
         "http_listen",
@@ -955,35 +966,7 @@ fn settle(result: LuaResult<()>) {
     }
 }
 
-fn create_require(lua: &Lua, base_directory: PathBuf, loader: ModuleLoader) -> LuaResult<Function> {
-    lua.create_function(move |lua, specifier: String| {
-        if let Some(name) = crate::builtin_name(&specifier) {
-            if standard_library_source(name).is_none() {
-                return Err(LuaError::RuntimeError(format!("unknown native module {specifier:?}; no matching module in lib/")));
-            }
-            return execute_standard_module(lua, name, &base_directory, loader.clone());
-        }
-        let legacy = standard_library_source(&specifier).is_some();
-        if let Some(bundle) = &loader.bundle {
-            if let Some(path) = bundle.resolve(&base_directory, &specifier, legacy).map_err(LuaError::runtime)? {
-                return execute_module(lua, &path, loader.clone());
-            }
-            return execute_standard_module(lua, &specifier, &base_directory, loader.clone());
-        }
-        if legacy {
-            // Compatibility aliases yield to a file relative to the importer.
-            // Explicit native prefixes always bypass local files and packages.
-            if let Some(path) = resolve_file(&base_directory.join(&specifier)).map_err(LuaError::RuntimeError)? {
-                return execute_module(lua, &path, loader.clone());
-            }
-            return execute_standard_module(lua, &specifier, &base_directory, loader.clone());
-        }
-
-        let module_path = resolve_module(&base_directory, &specifier)
-            .map_err(|error| LuaError::RuntimeError(error.to_string()))?;
-        execute_module(lua, &module_path, loader.clone())
-    })
-}
+use modules::create_require;
 
 fn standard_table(
     lua: &Lua,
@@ -1065,9 +1048,11 @@ fn execute_module(lua: &Lua, path: &Path, loader: ModuleLoader) -> LuaResult<Val
 
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
 
-    let result = chunk
-        .set_environment(module_environment(lua, directory, loader.clone())?)
-        .eval::<Value>();
+    let mut scoped = loader.clone();
+    scoped.owner = Some(loader.graph.begin(&cache_key));
+    let result = module_environment(lua, directory, scoped)
+        .and_then(|env| chunk.set_environment(env).eval::<Value>());
+    if result.is_err() { loader.graph.remove(&cache_key); }
     loader
         .file_loading
         .raw_set(cache_key.as_ref(), Value::Nil)?;

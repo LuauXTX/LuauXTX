@@ -165,3 +165,79 @@ impl Kind {
         Ok((Self::Struct(offsets.into_iter().zip(scalars).collect()), ty))
     }
 }
+
+// Layout inspection is independent of the fixed-size by-value call slots.
+fn layout(
+    lua: &mlua::Lua,
+    v: Value,
+    abi: FfiAbi,
+    depth: u8,
+    budget: &mut usize,
+) -> Result<(Type, Table)> {
+    if depth >= 16 || *budget == 0 {
+        return Err(Error::runtime("FFI layout too complex"));
+    }
+    *budget -= 1;
+    let info = lua.create_table()?;
+    let ty = if let Value::Table(desc) = v {
+        let mut fields = Vec::new();
+        if desc.contains_key("array")? {
+            keys(&desc, &["array", "count"])?;
+            let count = usize::try_from(super::scalar::integer(&desc.raw_get("count")?)?)
+                .map_err(Error::external)?;
+            if count == 0 || count > *budget {
+                return Err(Error::runtime("invalid FFI array count"));
+            }
+            for i in 0..count {
+                let (item, element) = layout(lua, desc.raw_get("array")?, abi, depth + 1, budget)?;
+                if i == 0 {
+                    info.set("element", element)?;
+                }
+                fields.push(item);
+            }
+        } else {
+            keys(&desc, &["struct"])?;
+            let raw = desc.raw_get::<Value>("struct")?;
+            let members = array(&raw, 4096)?;
+            if members.raw_len() == 0 {
+                return Err(Error::runtime("empty FFI struct"));
+            }
+            let children = lua.create_table()?;
+            for i in 1..=members.raw_len() {
+                let (field, child) = layout(lua, members.raw_get(i)?, abi, depth + 1, budget)?;
+                children.push(child)?;
+                fields.push(field);
+            }
+            info.set("fields", children)?;
+        }
+        let mut offsets = vec![0; fields.len()];
+        let ty = Type::structure(fields);
+        // libffi fills exactly one offset per field, using this target ABI.
+        if unsafe { raw::ffi_get_struct_offsets(abi, ty.as_raw_ptr(), offsets.as_mut_ptr()) }
+            != raw::ffi_status_FFI_OK
+        {
+            return Err(Error::runtime("unsupported FFI layout"));
+        }
+        info.set("offsets", offsets)?;
+        ty
+    } else if v
+        .as_string()
+        .is_some_and(|s| matches!(&*s.as_bytes(), b"pointer" | b"ptr" | b"string"))
+    {
+        Type::pointer()
+    } else {
+        Scalar::parse(&v)?.1
+    };
+    let raw = unsafe { &*ty.as_raw_ptr() };
+    info.set("size", raw.size)?;
+    info.set("alignment", raw.alignment)?;
+    Ok((ty, info))
+}
+pub(super) fn install_layout(lua: &mlua::Lua, m: &Table) -> Result<()> {
+    m.set(
+        "layout",
+        lua.create_function(|lua, (spec, convention): (Value, Value)| {
+            Ok(layout(lua, spec, abi(convention)?, 0, &mut 4096)?.1)
+        })?,
+    )
+}

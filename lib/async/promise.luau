@@ -4,8 +4,16 @@ local task = require("@luauxtx/async/task")
 local Promise = {}
 Promise.__index = Promise
 
+local pending = setmetatable({}, {__mode="k"})
 function Promise._new()
-    return setmetatable({ _state = "pending", _values = nil, _handlers = {} }, Promise)
+    local promise = setmetatable({ _state = "pending", _values = nil, _handlers = {} }, Promise)
+    pending[promise] = true
+    return promise
+end
+function Promise._active()
+    local count = 0
+    for _ in pending do count += 1 end
+    return count
 end
 
 function Promise:_settle(state, ...)
@@ -13,7 +21,9 @@ function Promise:_settle(state, ...)
         return
     end
 
+    pending[self] = nil
     self._state = state
+    self._token = nil
     self._values = table.pack(...)
     if self._wake then
         self._wake()
@@ -40,6 +50,32 @@ function Promise.new(executor)
         promise:_reject(reason)
     end
     return promise
+end
+
+-- Run a yielding operation on the current VM's task scheduler.
+function Promise.run(callback, ...)
+    local args = table.pack(...)
+    return Promise.new(function(resolve, reject)
+        task.spawn(function()
+            local values = table.pack(pcall(callback, table.unpack(args, 1, args.n)))
+            if values[1] then resolve(table.unpack(values, 2, values.n)) else reject(values[2]) end
+        end)
+    end)
+end
+
+-- Cancellable operations own a native cancellation token. Ordinary
+-- Promises cannot undo their executors and therefore return false.
+function Promise.cancellable(callback, ...)
+    local token = native.cancel_token()
+    local result = Promise.run(token.run, token, callback, ...)
+    result._token = token
+    return result
+end
+
+function Promise:cancel()
+    if not self._token or self._state ~= "pending" then return false end
+    self._token:cancel()
+    return true
 end
 
 function Promise.resolve(...)

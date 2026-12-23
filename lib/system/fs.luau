@@ -122,4 +122,49 @@ function fs.realpath(path)
     end)
 end
 
+function fs.open(path, mode)
+    return Promise.run(function()
+        local file = native.file_open(path, mode or "r")
+        local handle = {}
+        for _, name in {"read", "write", "seek", "flush", "truncate", "close"} do
+            handle[name] = function(_, ...) return Promise.run(file[name], file, ...) end
+        end
+        return handle
+    end)
+end
+
+function fs.map(path)
+    return Promise.run(native.file_map, path)
+end
+
+function fs.watch(path, options)
+    local handle = native.file_watch(path, option(options, "recursive", false))
+    local watcher = {}
+    function watcher:close() handle:close() end
+    watcher.cancel = watcher.close
+    function watcher:next() return Promise.cancellable(handle.next, handle) end
+    function watcher:onChange(callback)
+        assert(not self.done and type(callback) == "function", "expected one watcher callback")
+        self.done = Promise.run(function()
+            while true do
+                local event = handle:next()
+                if not event then return end
+                callback(event)
+            end
+        end)
+        self.done:catch(function() self:close() end)
+        return self.done
+    end
+    return watcher
+end
+
+function fs.reader(path, chunkSize)
+    local stream = require("@xtx/stream")
+    return fs.open(path):andThen(function(file) return stream.reader(file, chunkSize) end)
+end
+function fs.writer(path, mode)
+    local stream = require("@xtx/stream")
+    return fs.open(path, mode or "wx"):andThen(stream.writer)
+end
+
 return fs

@@ -42,6 +42,7 @@ struct Handle {
 pub fn module(lua: &Lua) -> Result<Table> {
     let module = lua.create_table()?;
     memory::install(lua, &module)?;
+    signature::install_layout(lua,&module)?;
     module.set(
         "lastError",
         lua.create_function(|_, ()| Ok(LAST_ERROR.get()))?,

@@ -78,7 +78,7 @@ pub(super) fn extract(
     write::atomic_write(path, overwrite, write)
 }
 
-fn bytes(value: Value) -> Result<Vec<u8>> {
+pub(super) fn bytes(value: Value) -> Result<Vec<u8>> {
     match value {
         Value::Buffer(buf) => Ok(buf.to_vec()),
         Value::String(s) => Ok(s.as_bytes().to_vec()),

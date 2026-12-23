@@ -254,3 +254,46 @@ The loader cannot verify that a valid declaration matches the native export.
 A wrong ABI, invalid pointer, or native fault can terminate the process even
 inside `pcall`. Run `cargo test --locked -p luauxtx --test ffi` to compile
 a temporary shared library and exercise the CLI and example on your system.
+
+
+## Layout and pointer fields
+
+In 0.4, `ffi.layout(spec, abi?)` uses the target's libffi layout rules.
+Use a scalar, pointer, string pointer, `{struct={...}}` or
+`{array=element, count=n}`. The result has `size` and `alignment` in
+bytes. Structs include `fields`, arrays include `element`, and both
+provide one-based lists of zero-based byte `offsets`. Layouts have a
+4,096-node budget and bounded nesting. Use `ffi.layout("usize").size`
+for native pointer width. Unsupported calling conventions are errors.
+
+```luau
+local ffi = require("@xtx/ffi")
+local layout = ffi.layout({struct={"u32", {array="u16", count=3}, "ptr"}}, "system")
+local offset = assert(layout.offsets)[3]
+local slot = ffi.alloc(layout.size, layout.alignment)
+local target = ffi.alloc(4)
+target:write(0, "demo")
+ffi.writePointer(slot, target, offset)
+local value = assert(ffi.readPointer(slot, offset))
+print(ffi.read(value, 0, 4))
+ffi.writePointer(slot, nil, offset)
+slot:free()
+target:free()
+```
+
+`ffi.alloc(bytes, alignment?)` accepts power-of-two alignments up to 65,536.
+Only the requested bytes are accessible. `writePointer(slot, value, offset?)`
+stores a native address directly. `readPointer(slot, offset?)` returns a
+pointer or nil for null. The default offset is zero. Both check the entire
+pointer-sized field for managed slots. Keep the exact target userdata and
+its owner alive while the address is in use. Managed slots keep weak
+provenance for an unchanged field written through this API. Expired or
+freed managed targets are rejected when that provenance is available.
+
+Raw copies, external slots, and values changed by native code can lose
+provenance. Treat untracked addresses as unsafe external pointers with
+unknown bounds and lifetime. Pointer fields never transfer ownership.
+Use these functions as ffixit's pointer codecs. Nested layout inspection
+does not extend the by-value calling ABI. Pass complex records by pointer
+when the native declaration allows. Callbacks remain synchronous and
+call-scoped. Never let native code retain them after the call.
